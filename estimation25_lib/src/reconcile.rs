@@ -347,6 +347,36 @@ impl Reconciled {
     /// ```
     #[must_use]
     pub fn table(&self) -> String {
+        self.render(None)
+    }
+
+    /// The sheets of [`lines`](Self::lines), in order.
+    #[must_use]
+    pub fn sheets(&self) -> Vec<Sheet> {
+        let mut sheets: Vec<Sheet> = self.lines.iter().map(|l| l.sheet).collect();
+        sheets.dedup();
+        sheets
+    }
+
+    /// [`table`](Self::table) of one sheet, without the sheet column.
+    #[must_use]
+    pub fn sheet_table(&self, sheet: Sheet) -> String {
+        self.render(Some(sheet))
+    }
+
+    /// Readings per source: `(used, MHO's, GH's, agreed)`, counted once per sheet and percentage.
+    #[must_use]
+    pub fn counts(&self) -> (usize, usize, usize, usize) {
+        let count = |keep: fn(&Line) -> bool| self.lines.iter().filter(|l| keep(l)).count();
+        (
+            count(|l| l.used.is_some()),
+            count(|l| l.mho.is_some()),
+            count(|l| l.gh.is_some()),
+            count(|l| l.status == Status::Agree),
+        )
+    }
+
+    fn render(&self, sheet: Option<Sheet>) -> String {
         let short = |source: Source| match source {
             Source::Mho => "MHO",
             Source::Gh => "GH",
@@ -384,19 +414,27 @@ impl Reconciled {
                 Status::Rejected => "✗ invalide".to_string(),
             }
         };
-        let rows: Vec<[String; 5]> =
-            std::iter::once(["Relevés", "%", "MHO", "GH", "Statut"].map(String::from))
-                .chain(self.lines.iter().map(|l| {
-                    [
-                        l.sheet.to_string(),
-                        l.pct.to_string(),
-                        value(l.mho),
-                        value(l.gh),
-                        status(l),
-                    ]
-                }))
-                .collect();
-        let mut widths = [0; 4];
+        let header = ["Relevés", "%", "MHO", "GH", "Statut"].map(String::from);
+        let rows: Vec<Vec<String>> = std::iter::once(header.to_vec())
+            .chain(
+                self.lines
+                    .iter()
+                    .filter(|l| sheet.is_none_or(|s| l.sheet == s))
+                    .map(|l| {
+                        vec![
+                            l.sheet.to_string(),
+                            l.pct.to_string(),
+                            value(l.mho),
+                            value(l.gh),
+                            status(l),
+                        ]
+                    }),
+            )
+            // Within one sheet, the sheet column says nothing.
+            .map(|row| row.into_iter().skip(usize::from(sheet.is_some())).collect())
+            .collect();
+        let columns = rows[0].len();
+        let mut widths = vec![0; columns - 1];
         for row in &rows {
             for (width, cell) in widths.iter_mut().zip(row) {
                 *width = (*width).max(cell.chars().count());
@@ -404,11 +442,11 @@ impl Reconciled {
         }
         let mut out = String::new();
         for row in &rows {
-            for (cell, width) in row[..4].iter().zip(widths) {
+            for (cell, &width) in row.iter().zip(&widths) {
                 out.push_str(cell);
                 out.push_str(&" ".repeat(width - cell.chars().count() + 2));
             }
-            out.push_str(&row[4]);
+            out.push_str(&row[columns - 1]);
             out.push('\n');
         }
         out
@@ -1696,6 +1734,12 @@ mod tests {
              tour de guet J17  58  3763 - 4449  —            MHO seul → GH\n\
              tour de guet J17  63  —            3791 - 4449  GH seul\n"
         );
+        assert_eq!(rec.sheets(), [Sheet::watchtower(17)]);
+        assert_eq!(
+            rec.sheet_table(Sheet::watchtower(17)).lines().nth(4),
+            Some("58  3763 - 4449  —            MHO seul → GH")
+        );
+        assert_eq!(rec.counts(), (5, 4, 4, 2));
     }
 
     #[test]
