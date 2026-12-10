@@ -6,22 +6,24 @@ use std::cmp;
 use tracing::{error, info};
 
 use debordo_lib::config::{
-    ESTIMATION_CANCEL_BUTTON, ESTIMATION_CONFIG_BUTTON, EstimationJob, EstimationOptions,
-    EstimationSource, EstimationStage, JobType, MAX_ITERATIONS, MAX_REPARO_TOTAL_WORK,
-    MAX_SEARCH_TOTAL_WORK, SimConfig, SimulationCitizen, SimulationJob, format_conf,
-    format_reparo_conf, parse_reparo_modal_text, parse_reparo_result_content,
+    ESTIMATION_CANCEL_BUTTON, ESTIMATION_CONFIG_BUTTON, ESTIMATION_DETAIL_BUTTON, EstimationJob,
+    EstimationOptions, EstimationSource, EstimationStage, JobType, MAX_ITERATIONS,
+    MAX_REPARO_TOTAL_WORK, MAX_SEARCH_TOTAL_WORK, SimConfig, SimulationCitizen, SimulationJob,
+    format_conf, format_reparo_conf, parse_reparo_modal_text, parse_reparo_result_content,
     parse_result_message_content, parse_risk_percent, risk_percent_from_value,
 };
 use debordo_lib::discord::{
     Attachment, DiscordInteraction, DiscordResponse, interaction_types, response_types,
     verify_discord_signature,
 };
+use debordo_lib::estimation::ApiReport;
 use debordo_lib::screenshot::{
     CAPTURE_INPUT, MAX_CAPTURE_BYTES, READ_CAPTURE_COMMAND, REVIEW_CITIZENS_BUTTON,
     review_message_conf,
 };
 use debordo_lib::{database, myhordes};
 use estimation25_lib::parse::InputOverrides;
+use estimation25_lib::sync::Mode;
 
 async fn handler(
     event: LambdaEvent<ApiGatewayV2httpRequest>,
@@ -73,6 +75,8 @@ async fn handler(
 
             if cmd_name == "register-key" {
                 handle_register_key_command()
+            } else if cmd_name == ESTIMATION_SYNC_COMMAND {
+                handle_estimation_sync_command(&interaction, &dynamodb_client).await
             } else if cmd_name == "reparo" {
                 handle_reparo_command(interaction, &dynamodb_client, &ssm_client, http_client).await
             } else if cmd_name == "estimation25" {
@@ -174,6 +178,41 @@ async fn handle_component_interaction(
         };
     }
 
+    // `/estimation25`: the comparison of the sources lives in the run's report (kept 24 h).
+    if let Some(run_id) = custom_id.strip_prefix(ESTIMATION_DETAIL_BUTTON) {
+        let report = database::get_estimation_report(run_id, dynamodb_client).await;
+        let report = match report {
+            Ok(Some(stored)) => serde_json::from_str::<ApiReport>(&stored.json).map_err(|e| {
+                error!("Unreadable /estimation25 report {}: {}", run_id, e);
+            }),
+            Ok(None) => {
+                return Ok(ephemeral_message(
+                    "Détail expiré (conservé 24 h) : relancez `/estimation25`.",
+                ));
+            }
+            Err(e) => {
+                error!("Failed to read /estimation25 report {}: {}", run_id, e);
+                Err(())
+            }
+        };
+        let Ok(report) = report else {
+            return Ok(ephemeral_message(
+                "Erreur : détail indisponible pour le moment. Réessayez.",
+            ));
+        };
+        let (content, embeds) = report.detail();
+        let content = debordo_lib::config::truncate_for_discord(&content, 2000, "\n…");
+        let response = DiscordResponse {
+            response_type: response_types::CHANNEL_MESSAGE_WITH_SOURCE,
+            data: Some(serde_json::json!({
+                "content": content,
+                "embeds": embeds,
+                "flags": 64
+            })),
+        };
+        return Ok(build_json_response(200, &response));
+    }
+
     if custom_id == "vconf" || custom_id.starts_with("vconf:") {
         let msg_content = interaction
             .message
@@ -233,6 +272,75 @@ fn handle_ping() -> Result<ApiGatewayV2httpResponse, Error> {
         data: None,
     };
     Ok(build_json_response(200, &response))
+}
+
+/// Answer to a registered key: what the key is used for, the consent to the sync included.
+const REGISTERED_KEY_MESSAGE: &str = "Votre clé API a été enregistrée de manière sécurisée.\n\
+    `/estimation25` s'en sert pour lire votre ville sur MyHordes et vos relevés de la tour de guet \
+    sur Gest'Hordes. Une fois la seed trouvée, il peut aussi y ajouter les relevés connus de \
+    MyHordes Optimizer seul : c'est en simulation tant que vous n'activez pas \
+    `/estimation25-sync mode:on`.";
+
+const ESTIMATION_SYNC_COMMAND: &str = "estimation25-sync";
+
+/// `/estimation25-sync mode:off|dry|on`: whether `/estimation25` copies to each source the
+/// readings it lacks, stored with the user's key.
+async fn handle_estimation_sync_command(
+    interaction: &DiscordInteraction,
+    dynamodb_client: &aws_sdk_dynamodb::Client,
+) -> Result<ApiGatewayV2httpResponse, Error> {
+    let Some(user_id) = interaction.user_id() else {
+        return Ok(ephemeral_message("Erreur : utilisateur inconnu."));
+    };
+    let mode = interaction
+        .data
+        .as_ref()
+        .and_then(|d| d.options.as_deref())
+        .unwrap_or_default()
+        .iter()
+        .find(|o| o.name == "mode")
+        .and_then(|o| o.value.as_str())
+        .map(str::parse::<Mode>);
+    let mode = match mode {
+        Some(Ok(mode)) => mode,
+        Some(Err(e)) => return Ok(ephemeral_message(&format!("Erreur : {e}."))),
+        None => {
+            return Ok(ephemeral_message(
+                "Erreur : précisez `mode` (off, dry ou on).",
+            ));
+        }
+    };
+    match database::set_sync_mode(user_id, &mode.to_string(), dynamodb_client).await {
+        Ok(true) => Ok(ephemeral_message(sync_mode_message(mode))),
+        Ok(false) => Ok(ephemeral_message(
+            "Enregistrez d'abord votre clé avec `/register-key` : la synchro écrit avec elle.",
+        )),
+        Err(e) => {
+            error!("Failed to store the sync mode: {}", e);
+            Ok(ephemeral_message(
+                "Erreur lors de l'enregistrement du mode. Veuillez réessayer.",
+            ))
+        }
+    }
+}
+
+fn sync_mode_message(mode: Mode) -> &'static str {
+    match mode {
+        Mode::Off => {
+            "🔄 Synchro désactivée : `/estimation25` compare toujours MyHordes Optimizer \
+                      et Gest'Hordes, sans rien proposer d'écrire."
+        }
+        Mode::Dry => {
+            "🔄 Synchro en simulation : `/estimation25` indique les relevés qu'il \
+                      ajouterait à chaque source, sans rien écrire."
+        }
+        Mode::On => {
+            "🔄 Synchro activée : une fois la seed trouvée, `/estimation25` ajoute sur \
+                     Gest'Hordes, avec votre clé, les relevés connus de MyHordes Optimizer seul. \
+                     Il n'écrase jamais un relevé existant. MyHordes Optimizer reste en \
+                     simulation pour l'instant."
+        }
+    }
 }
 
 fn handle_register_key_command() -> Result<ApiGatewayV2httpResponse, Error> {
@@ -329,7 +437,7 @@ async fn handle_modal_submit(
             let response = DiscordResponse {
                 response_type: response_types::CHANNEL_MESSAGE_WITH_SOURCE,
                 data: Some(serde_json::json!({
-                    "content": "Votre clé API a été enregistrée de manière sécurisée.",
+                    "content": REGISTERED_KEY_MESSAGE,
                     "flags": 64
                 })),
             };
@@ -1106,6 +1214,11 @@ async fn handle_estimation25_command(
         .and_then(|m| m.city.as_ref())
         .is_some_and(|c| c.hard);
 
+    // Gest'Hordes gives the readings of the key owner's own town only.
+    let gesthordes = map
+        .as_ref()
+        .is_some_and(|m| m.id.is_some() && m.id == town_id);
+
     let (town_id, day) = match (town_id, day) {
         (Some(town_id), Some(day)) => (town_id, day),
         (Some(_), None) => {
@@ -1121,10 +1234,11 @@ async fn handle_estimation25_command(
 
     let job = estimation_plan_job(
         &interaction,
-        EstimationSource::Mho {
+        EstimationSource::Api {
             town_id,
             day,
             pandemonium,
+            gesthordes,
         },
         opts.overrides,
     );
@@ -1248,10 +1362,11 @@ async fn handle_estimation25_modal_submit(
             };
             let job = estimation_plan_job(
                 &interaction,
-                EstimationSource::Mho {
+                EstimationSource::Api {
                     town_id,
                     day,
                     pandemonium: false,
+                    gesthordes: false,
                 },
                 overrides,
             );

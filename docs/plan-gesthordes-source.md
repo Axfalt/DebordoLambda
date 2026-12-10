@@ -370,46 +370,73 @@ incohérents (…)`, `⚠️ Gest'Hordes : synchro arrêtée, <raison>`. Unsolve
 
 ## Phase 8: Discord bot (`/estimation25`)
 
+**Done**, with these choices (details below each section):
+- `EstimationSource::Api { town_id, day, pandemonium, gesthordes }`: the receiver sets
+  `gesthordes` when the town is the one of the caller's key (no per-user "GH off" setting).
+- The report (`debordo_lib::estimation::ApiReport`: reconciliation, unread source, sync mode,
+  overrides) is stored in its **own item** (`{run_id}#report`, same table and TTL): the run item
+  is updated by 128 parts several times, and DynamoDB bills a write by the item's size.
+- The diagnosis runs one **search run per source** (`{run_id}-mho`, then `{run_id}-gh`), each
+  with its parts, watchdog and "Annuler" button, through `SearchPurpose::Diagnose` on the part
+  jobs (no separate `Diagnose` stage). Its last part posts the verdict.
+- The worker reads the key and the sync mode from DynamoDB in the plan stage (to read GH), and
+  the key again in the last part only to write to GH. Receiver and worker share one IAM role, so
+  the worker already may read the key table and the SSM secret; the dev worker now gets
+  `USER_TABLE_NAME`.
+
 ### Job and state
-- [ ] `EstimationSource::Mho` becomes `EstimationSource::Api { town_id, day, pandemonium, sources }`.
+- [x] `EstimationSource::Mho` becomes `EstimationSource::Api { town_id, day, pandemonium, sources }`.
       Add `#[serde(alias = "Mho")]` so jobs queued during the deploy still decode.
-- [ ] **Plan stage** (`resolve_readings`):
+- [x] **Plan stage** (`resolve_readings`):
   - Fetch `MHO(D)`, `MHO(D-1)` and `GH` in parallel with `tokio::join!`.
   - Read GH only when the run targets the key owner's town and current day, and the user hasn't
     turned GH off.
   - Run `reconcile`, and store the `Reconciled` report (issues + `SyncPlan`) in the run's DynamoDB
     item next to the config.
-- [ ] **Last part** (the one that posts the result):
+- [x] **Last part** (the one that posts the result):
   - Read the report back, apply the Phase 5 gate, and run the Phase 6 sync if the user's mode
     allows it.
   - Add the comparison and sync sections to the message.
   - The diagnosis re-runs (Phase 5) are planned by that same last part as a follow-up stage
     (`EstimationStage::Diagnose`).
-- [ ] **User key**: never put it in SQS. The worker reads it from DynamoDB (`get_user_key`) using
+- [x] **User key**: never put it in SQS. The worker reads it from DynamoDB (`get_user_key`) using
       `user_id`. Check the worker's IAM role can read the key table and the SSM parameter, and add
       them to `infra` if not.
 
 ### Messages (in French)
-- [ ] Result header: `Relevés : 11 (MHO 9, Gest'Hordes 6, en commun 4)`.
-- [ ] Section `⚠️ Écarts`: one line per issue, e.g.
+- [x] Result header: `Relevés : 11 (MHO 9, Gest'Hordes 6, en commun 4)`.
+- [x] Section `⚠️ Écarts`: one line per issue, e.g.
       `42 % (tour de guet) : MHO 2101-2690 ≠ GH 2101-2650 — GH incohérent avec 38 %/46 %`.
-- [ ] Section `🔄 Synchro`: written, refused (with the reason), or simulation only.
-- [ ] Button `Voir le détail` showing the full reconciliation table, as the CLI prints it.
-- [ ] When a source is down: `Gest'Hordes injoignable — relevés MHO seuls` (never fatal).
+- [x] Section `🔄 Synchro`: written, refused (with the reason), or simulation only.
+- [x] Button `Voir le détail` showing the full reconciliation table, as the CLI prints it.
+- [x] When a source is down: `Gest'Hordes injoignable — relevés MHO seuls` (never fatal).
+
+Done. The header and the sources' lines go after the result, as `-#` lines; at most 6 issues,
+the rest behind the button. The sync lines only show when there was something to give a source.
+"Voir le détail" answers privately: every issue, then one table per sheet as embeds (a message
+holds 2000 characters, a full day's tables about 5000). MHO down is not fatal either when GH
+was read: `MyHordes Optimizer injoignable — relevés Gest'Hordes seuls`.
 
 ### Consent and settings
-- [ ] Update the `/register-key` text: the key is used to read **and write** the town's watchtower
+- [x] Update the `/register-key` text: the key is used to read **and write** the town's watchtower
       readings on Gest'Hordes (and on MHO if it requires the key).
-- [ ] Command `/estimation25-sync mode:off|dry|on`, stored with the user's key.
-- [ ] A user must turn sync on themselves. It stays in `dry` mode by default.
+- [x] Command `/estimation25-sync mode:off|dry|on`, stored with the user's key.
+- [x] A user must turn sync on themselves. It stays in `dry` mode by default.
+
+Done. The mode is stored as `sync_mode` in the key's item, written by reading the item and
+putting it back conditioned on the key (no new IAM action). Registering a key again replaces the
+item, so the mode goes back to `dry`.
 
 ### Tests
 - [ ] `resolve_readings` with mocked HTTP (or parsing split from HTTP):
   - MHO only, GH only, both;
   - GH down, GH stale;
   - a conflict, a sync in dry-run mode.
-- [ ] The report survives the DynamoDB round trip.
-- [ ] Old `Mho` jobs still deserialize.
+- [x] The report survives the DynamoDB round trip.
+- [x] Old `Mho` jobs still deserialize.
+
+The reconciliation, the sync and the messages are tested in the library and in
+`src/estimation.rs`; `resolve_readings` itself (HTTP and DynamoDB) is only tried on the dev bot.
 
 ---
 

@@ -13,15 +13,16 @@ use tokio::time::{Duration, MissedTickBehavior, interval_at, sleep, timeout};
 use tracing::{error, info};
 
 use debordo_lib::config::{
-    ESTIMATION_CANCEL_BUTTON, ESTIMATION_CONFIG_BUTTON, EstimationJob, EstimationSource,
-    EstimationStage, JobType, SimulationJob, format_conf, format_defense_search_results,
-    format_reparo_results, format_results, truncate_for_discord,
+    ESTIMATION_CANCEL_BUTTON, ESTIMATION_CONFIG_BUTTON, ESTIMATION_DETAIL_BUTTON, EstimationJob,
+    EstimationSource, EstimationStage, JobType, SearchPurpose, SimulationJob, format_conf,
+    format_defense_search_results, format_reparo_results, format_results, truncate_for_discord,
 };
 use debordo_lib::database;
 use debordo_lib::discord::api::{
-    send_followup, send_followup_with_button, send_followup_with_cancel, send_followup_with_review,
-    send_followup_without_buttons,
+    send_followup, send_followup_with_cancel, send_followup_with_result_buttons,
+    send_followup_with_review, send_followup_without_buttons,
 };
+use debordo_lib::estimation::{ApiReport, HttpTransport, capitalize};
 use debordo_lib::quickchart::{build_chart_config, create_chart_url};
 use debordo_lib::screenshot::{
     MAX_CAPTURE_BYTES, OcrWord, REVIEW_CITIZENS_BUTTON, capture_for_textract, citizens_from_rows,
@@ -30,8 +31,10 @@ use debordo_lib::screenshot::{
 use debordo_lib::simulation::{
     complete_overflow_probability, overflow_probability, required_defense,
 };
-use estimation25_lib::mho::{self, MhoEstimations};
+use estimation25_lib::mho;
 use estimation25_lib::parse::InputOverrides;
+use estimation25_lib::reconcile::{self, Diagnosis, Source, SourceCheck};
+use estimation25_lib::sync::{self, Mode};
 use estimation25_lib::{
     EstimConf, EstimationError, EstimationInput, format_summary, parse_text, seed_slice,
 };
@@ -112,6 +115,8 @@ struct Clients {
     http: reqwest::Client,
     sqs: aws_sdk_sqs::Client,
     dynamodb: aws_sdk_dynamodb::Client,
+    /// Decrypts the keys registered with `/register-key` (Gest'Hordes).
+    ssm: aws_sdk_ssm::Client,
     lambda: aws_sdk_lambda::Client,
     textract: aws_sdk_textract::Client,
     /// Queue of the `/estimation25` watchdogs.
@@ -511,18 +516,18 @@ fn caller(job: &SimulationJob) -> Option<String> {
     job.estimation.as_ref().and_then(|e| e.user_id.clone())
 }
 
-/// A follow-up job of the same interaction and caller.
-fn estimation_job(
-    job: &SimulationJob,
-    overrides: &InputOverrides,
-    stage: EstimationStage,
-) -> SimulationJob {
+/// A follow-up job of the same interaction, caller and overrides.
+fn estimation_job(job: &SimulationJob, stage: EstimationStage) -> SimulationJob {
     SimulationJob {
         token: job.token.clone(),
         application_id: job.application_id.clone(),
         job_type: JobType::Estimation,
         estimation: Some(EstimationJob {
-            overrides: overrides.clone(),
+            overrides: job
+                .estimation
+                .as_ref()
+                .map(|e| e.overrides.clone())
+                .unwrap_or_default(),
             stage,
             user_id: caller(job),
         }),
@@ -538,24 +543,38 @@ fn config_button_id(run_id: &str) -> String {
     format!("{ESTIMATION_CONFIG_BUTTON}{run_id}")
 }
 
+fn detail_button_id(run_id: &str) -> String {
+    format!("{ESTIMATION_DETAIL_BUTTON}{run_id}")
+}
+
+/// Buttons of a result: "Voir la configuration" of run `run_id` and, with `detail`, "Voir le
+/// détail" (the comparison of the sources).
+#[derive(Clone, Copy)]
+struct ResultButtons<'a> {
+    run_id: &'a str,
+    detail: bool,
+}
+
 /// Final outcome of a run (result or failure), edited into the waiting message: it stays under
 /// the command that started the run. An edit notifies no mention, so the caller is not pinged.
-/// `button` adds the "Voir la configuration" button (results only).
+/// `buttons` are those of a result (none for a failure).
 async fn deliver(
     job: &SimulationJob,
     clients: &Clients,
     content: &str,
-    button: Option<&str>,
+    buttons: Option<ResultButtons<'_>>,
 ) -> Result<(), Error> {
-    match button {
-        Some(custom_id) => {
+    match buttons {
+        Some(ResultButtons { run_id, detail }) => {
             let content = discord_text(content);
-            send_followup_with_button(
+            let detail_id = detail.then(|| detail_button_id(run_id));
+            send_followup_with_result_buttons(
                 &clients.http,
                 &job.application_id,
                 &job.token,
                 &content,
-                custom_id,
+                &config_button_id(run_id),
+                detail_id.as_deref(),
             )
             .await?;
             Ok(())
@@ -601,6 +620,7 @@ async fn process_estimation_job(job: SimulationJob, clients: &Clients) -> Result
             parts,
             input,
             sent_at_ms,
+            purpose,
         } => {
             if let Some(sent) = sent_at_ms {
                 info!(
@@ -611,7 +631,13 @@ async fn process_estimation_job(job: SimulationJob, clients: &Clients) -> Result
                     now_ms().saturating_sub(sent)
                 );
             }
-            run_estimation_part(&job, &run_id, index, parts, input, clients).await
+            let part = Part {
+                run_id: &run_id,
+                index,
+                parts,
+                purpose: &purpose,
+            };
+            run_estimation_part(&job, part, input, clients).await
         }
         EstimationStage::Watchdog { run_id, parts } => {
             check_estimation_run(&job, &run_id, parts, clients).await
@@ -683,14 +709,16 @@ async fn check_estimation_run(
     .await
 }
 
-/// Readings of the run, as the CLI would read them (MyHordes Optimizer or pasted text), with
-/// their pasteable text (kept for the result's "Voir la configuration" button).
+/// Readings of the run (pasted text, or MyHordes Optimizer and Gest'Hordes reconciled), their
+/// pasteable text (kept for the result's "Voir la configuration" button) and, from the APIs,
+/// the report of the sources.
 async fn resolve_readings(
+    job: &SimulationJob,
     source: EstimationSource,
     overrides: &InputOverrides,
-    http: &reqwest::Client,
-) -> Result<(EstimationInput, String), String> {
-    let (town_id, day, pandemonium) = match source {
+    clients: &Clients,
+) -> Result<(EstimationInput, String, Option<ApiReport>), String> {
+    let (town_id, day, pandemonium, gesthordes) = match source {
         EstimationSource::Text(text) => {
             let parsed = parse_text(&text);
             let (settings, town_id) = (parsed.settings(overrides), parsed.town_id);
@@ -698,62 +726,101 @@ async fn resolve_readings(
                 .into_input(overrides)
                 .map_err(|e| format!("❌ Erreur : {e}"))?;
             let config = estimation25_lib::parse::format_input_text(&input, &settings, town_id);
-            return Ok((input, config));
+            return Ok((input, config, None));
         }
-        EstimationSource::Mho {
+        EstimationSource::Api {
             town_id,
             day,
             pandemonium,
-        } => (town_id, day, pandemonium),
+            gesthordes,
+        } => (town_id, day, pandemonium, gesthordes),
     };
+
+    // The key is read here, never carried by a job.
+    let user = caller(job).filter(|_| gesthordes);
+    let (user_key, sync_mode) = match &user {
+        Some(user) => tokio::join!(
+            database::get_user_key(user, &clients.dynamodb, &clients.ssm),
+            database::get_sync_mode(user, &clients.dynamodb)
+        ),
+        None => (Ok(None), Ok(None)),
+    };
+    let user_key = user_key.unwrap_or_else(|e| {
+        error!(
+            "Could not read the key of the caller for Gest'Hordes: {}",
+            e
+        );
+        None
+    });
+    let sync_mode = sync_mode
+        .unwrap_or_else(|e| {
+            error!("Could not read the sync mode of the caller: {}", e);
+            None
+        })
+        .and_then(|mode| mode.parse().ok())
+        .unwrap_or_default();
 
     let attack_day = day + i64::from(overrides.future.unwrap_or(false));
     let [attack_payload, eve_payload] = mho::payload_days(attack_day);
-    let (attack, eve) = tokio::join!(
-        fetch_mho(http, attack_payload, town_id),
-        fetch_mho(http, eve_payload, town_id)
+    let transport = HttpTransport {
+        http: &clients.http,
+        town_id,
+        user_key,
+    };
+    let read_gh = async {
+        if gesthordes {
+            Some(transport.gh_state().await)
+        } else {
+            None
+        }
+    };
+    let (attack, eve, gh) = tokio::join!(
+        transport.mho_payload(attack_payload),
+        transport.mho_payload(eve_payload),
+        read_gh
     );
-    let (attack, eve) = (attack?, eve?);
+    let mho = attack.and_then(|attack| eve.map(|eve| (attack, eve)));
+    let (attack, eve, gh, unread) = match (mho, gh) {
+        (Ok((attack, eve)), None) => (attack, eve, None, None),
+        (Ok((attack, eve)), Some(Ok(gh))) => (attack, eve, Some(gh), None),
+        (Ok((attack, eve)), Some(Err(e))) => {
+            info!("Gest'Hordes unread for town {}: {}", town_id, e);
+            (attack, eve, None, Some((Source::Gh, e)))
+        }
+        (Err(e), Some(Ok(gh))) => {
+            info!("MyHordes Optimizer unread for town {}: {}", town_id, e);
+            (None, None, Some(gh), Some((Source::Mho, e)))
+        }
+        (Err(e), _) => return Err(format!("❌ {}.", capitalize(&e))),
+    };
 
     let overrides = overrides.clone().for_town(pandemonium);
-    let input = mho::attack_input(attack_day, attack.as_ref(), eve.as_ref(), &overrides)
-        .map_err(|e| match e {
-            EstimationError::NoReadings => format!(
-                "❌ MyHordes Optimizer n'a aucun relevé pour la ville {town_id} (attaque du J{attack_day})."
-            ),
-            e => format!("❌ Erreur : {e}"),
-        })?;
+    let reconciled = reconcile::reconcile(
+        attack_day,
+        attack.as_ref(),
+        eve.as_ref(),
+        gh.as_ref(),
+        &overrides,
+    );
+    let input = reconciled.input(&overrides).map_err(|e| match e {
+        EstimationError::NoReadings if gesthordes => format!(
+            "❌ Ni MyHordes Optimizer ni Gest'Hordes n'ont de relevé pour la ville {town_id} (attaque du J{attack_day})."
+        ),
+        EstimationError::NoReadings => format!(
+            "❌ MyHordes Optimizer n'a aucun relevé pour la ville {town_id} (attaque du J{attack_day})."
+        ),
+        e => format!("❌ Erreur : {e}"),
+    })?;
     let config = estimation25_lib::parse::format_input_text(&input, &overrides, Some(town_id));
-    Ok((input, config))
-}
-
-/// What the watchtower showed on `day` (`None` before day 1).
-async fn fetch_mho(
-    http: &reqwest::Client,
-    day: i64,
-    town_id: i64,
-) -> Result<Option<MhoEstimations>, String> {
-    if day < 1 {
-        return Ok(None);
-    }
-    let (header, origin) = mho::ORIGIN_HEADER;
-    let response = http
-        .get(mho::estimations_url(day, town_id))
-        .header(header, origin)
-        .send()
-        .await
-        .map_err(|e| format!("❌ MyHordes Optimizer injoignable : {e}"))?;
-    let status = response.status();
-    let body = response
-        .text()
-        .await
-        .map_err(|e| format!("❌ Réponse de MyHordes Optimizer illisible : {e}"))?;
-    if !status.is_success() {
-        return Err(format!("❌ MyHordes Optimizer a répondu {status}."));
-    }
-    MhoEstimations::from_json(&body)
-        .map(Some)
-        .map_err(|e| format!("❌ Réponse de MyHordes Optimizer inattendue : {e}"))
+    let report = ApiReport {
+        town_id,
+        overrides,
+        reconciled,
+        gesthordes,
+        unread,
+        sync: sync_mode,
+    };
+    Ok((input, config, Some(report)))
 }
 
 async fn plan_estimation(
@@ -762,17 +829,14 @@ async fn plan_estimation(
     overrides: &InputOverrides,
     clients: &Clients,
 ) -> Result<(), Error> {
-    let (input, config) = match resolve_readings(source, overrides, &clients.http).await {
+    let (input, config, report) = match resolve_readings(job, source, overrides, clients).await {
         Ok(resolved) => resolved,
         Err(message) => return reply(job, clients, &message).await,
     };
     if let Err(e) = estimation25_lib::check_input(&input, &EstimConf::default()) {
         return reply(job, clients, &format!("❌ Erreur : {e}")).await;
     }
-    let (Some(queue_url), Some(function_name)) = (
-        clients.queue_url.as_deref(),
-        clients.function_name.as_deref(),
-    ) else {
+    if clients.queue_url.is_none() || clients.function_name.is_none() {
         error!(
             "SQS_QUEUE_URL or AWS_LAMBDA_FUNCTION_NAME is not set on the worker: cannot fan \
              /estimation25 out"
@@ -783,7 +847,7 @@ async fn plan_estimation(
             "❌ La recherche n'est pas configurée sur ce serveur.",
         )
         .await;
-    };
+    }
 
     let parts = estimation_parts();
     let run_id = database::estimation_run_id(&job.token);
@@ -815,6 +879,18 @@ async fn plan_estimation(
             .await;
         }
     }
+    if let Some(report) = &report {
+        // Without it, the result only lacks the comparison of the sources.
+        let stored = database::put_estimation_report(
+            &run_id,
+            &serde_json::to_string(report)?,
+            &clients.dynamodb,
+        )
+        .await;
+        if let Err(e) = stored {
+            error!("Failed to store the report of run {}: {}", run_id, e);
+        }
+    }
     send_followup_with_cancel(
         &clients.http,
         &job.application_id,
@@ -823,6 +899,30 @@ async fn plan_estimation(
         &cancel_button_id(&run_id),
     )
     .await?;
+    fan_out(job, clients, &run_id, parts, input, SearchPurpose::Result).await
+}
+
+/// Starts the `parts` part jobs of run `run_id` (already created) and its watchdog.
+async fn fan_out(
+    job: &SimulationJob,
+    clients: &Clients,
+    run_id: &str,
+    parts: u32,
+    input: EstimationInput,
+    purpose: SearchPurpose,
+) -> Result<(), Error> {
+    let (Some(queue_url), Some(function_name)) = (
+        clients.queue_url.as_deref(),
+        clients.function_name.as_deref(),
+    ) else {
+        return deliver_failure(
+            job,
+            clients,
+            run_id,
+            "❌ La recherche n'est pas configurée sur ce serveur.",
+        )
+        .await;
+    };
 
     // The parts invoke this worker asynchronously instead of going through SQS: its trigger adds
     // pollers a few per second, so the last parts of a 16-part run waited ~14 s to start.
@@ -831,13 +931,13 @@ async fn plan_estimation(
     for index in 0..parts {
         let part = estimation_job(
             job,
-            overrides,
             EstimationStage::Part {
-                run_id: run_id.clone(),
+                run_id: run_id.to_string(),
                 index,
                 parts,
                 input: input.clone(),
                 sent_at_ms: Some(sent_at_ms),
+                purpose: purpose.clone(),
             },
         );
         // Same shape as an SQS event, so `handler` takes both.
@@ -874,7 +974,7 @@ async fn plan_estimation(
         return deliver_failure(
             job,
             clients,
-            &run_id,
+            run_id,
             "❌ La recherche n'a pas pu démarrer. Réessayez.",
         )
         .await;
@@ -884,9 +984,8 @@ async fn plan_estimation(
     // Delayed check, so a lost or failed part cannot leave the waiting message forever.
     let watchdog = estimation_job(
         job,
-        overrides,
         EstimationStage::Watchdog {
-            run_id: run_id.clone(),
+            run_id: run_id.to_string(),
             parts,
         },
     );
@@ -904,14 +1003,27 @@ async fn plan_estimation(
     Ok(())
 }
 
-async fn run_estimation_part(
-    job: &SimulationJob,
-    run_id: &str,
+/// Which part of which run a part job searches.
+#[derive(Clone, Copy)]
+struct Part<'a> {
+    run_id: &'a str,
     index: u32,
     parts: u32,
+    purpose: &'a SearchPurpose,
+}
+
+async fn run_estimation_part(
+    job: &SimulationJob,
+    part: Part<'_>,
     input: EstimationInput,
     clients: &Clients,
 ) -> Result<(), Error> {
+    let Part {
+        run_id,
+        index,
+        parts,
+        purpose,
+    } = part;
     let Some(slice) = seed_slice(index, parts) else {
         error!("Part {} out of range for {} parts", index, parts);
         return Ok(());
@@ -955,7 +1067,7 @@ async fn run_estimation_part(
             () = &mut deadline => break None,
             _ = ticks.tick(), if live => {
                 let searched = progress.load(Ordering::Relaxed);
-                live = show_progress(job, clients, run_id, index, searched).await;
+                live = show_progress(job, clients, part, searched).await;
                 if !live {
                     // The run was reported (result, failure or cancelled by its caller) or
                     // this part was already recorded by an earlier delivery: the rest of the
@@ -1026,25 +1138,288 @@ async fn run_estimation_part(
             .await;
         }
     };
-    let button = config_button_id(run_id);
+    match purpose {
+        SearchPurpose::Result => finish_run(job, clients, run_id, &input, done).await,
+        SearchPurpose::Diagnose {
+            main_run,
+            source,
+            mho,
+        } => {
+            let found = done.summary.is_some_and(|s| s.seeds > 0);
+            info!(
+                "Diagnosis of run {}: {} readings alone {} seeds",
+                main_run,
+                source,
+                if found { "find" } else { "find no" }
+            );
+            let Some((report, started_at)) = load_report(main_run, clients).await else {
+                return interrupted_diagnosis(job, clients, main_run).await;
+            };
+            let diagnosis = DiagnosisRun {
+                main_run,
+                report: &report,
+                started_at,
+            };
+            match source {
+                Source::Mho => diagnosis.check_gh(job, clients, Some(found)).await,
+                Source::Gh => {
+                    let verdict = Diagnosis::new(0, *mho, Some(found));
+                    diagnosis.post(job, clients, verdict).await
+                }
+            }
+        }
+    }
+}
+
+/// The diagnosis of `main_run` could not go on: says only that no seed matched.
+async fn interrupted_diagnosis(
+    job: &SimulationJob,
+    clients: &Clients,
+    main_run: &str,
+) -> Result<(), Error> {
+    let content = "❌ Aucune seed ne reproduit ces relevés (vérification des sources interrompue).";
+    let buttons = ResultButtons {
+        run_id: main_run,
+        detail: true,
+    };
+    deliver(job, clients, content, Some(buttons)).await
+}
+
+/// The report of run `run_id` and when it started, `None` when it has none (pasted readings)
+/// or it can't be read.
+async fn load_report(run_id: &str, clients: &Clients) -> Option<(ApiReport, u64)> {
+    let stored = match database::get_estimation_report(run_id, &clients.dynamodb).await {
+        Ok(stored) => stored?,
+        Err(e) => {
+            error!("Failed to read the report of run {}: {}", run_id, e);
+            return None;
+        }
+    };
+    match serde_json::from_str(&stored.json) {
+        Ok(report) => Some((report, stored.started_at)),
+        Err(e) => {
+            error!("Unreadable report of run {}: {}", run_id, e);
+            None
+        }
+    }
+}
+
+/// The run is complete: posts its result, with the comparison of the sources and the sync, or
+/// starts the diagnosis when the readings of two sources matched no seed.
+async fn finish_run(
+    job: &SimulationJob,
+    clients: &Clients,
+    run_id: &str,
+    input: &EstimationInput,
+    done: database::CompletedRun,
+) -> Result<(), Error> {
+    let report = load_report(run_id, clients).await;
+    let runs = done.summary.map_or(0, |s| s.seeds);
+    if runs == 0
+        && let Some((report, started_at)) = &report
+        && report.compared()
+    {
+        let diagnosis = DiagnosisRun {
+            main_run: run_id,
+            report,
+            started_at: *started_at,
+        };
+        return diagnosis.start(job, clients).await;
+    }
+
     let estimate = done
         .summary
         .ok_or(EstimationError::Inconsistent)
-        .and_then(|summary| Ok((estimation25_lib::observations(&input)?, summary)));
-    let (content, button) = match estimate {
-        Ok((observations, summary)) => (
-            format!(
-                "{}\n-# ⏱️ {ESTIMATION_SEEDS} runs testées en {} s",
-                format_summary(&input, &observations, summary),
-                database::seconds_since(done.started_at)
-            ),
-            Some(button.as_str()),
-        ),
-        Err(e) => (format!("❌ Erreur : {e}"), None),
+        .and_then(|summary| Ok((estimation25_lib::observations(input)?, summary)));
+    let (summary, observations) = match estimate {
+        Ok((observations, summary)) => (summary, observations),
+        Err(e) => return deliver(job, clients, &format!("❌ Erreur : {e}"), None).await,
     };
-    deliver(job, clients, &content, button).await?;
+    let mut content = format!(
+        "{}\n-# ⏱️ {ESTIMATION_SEEDS} runs testées en {} s",
+        format_summary(input, &observations, summary),
+        database::seconds_since(done.started_at)
+    );
+    let report = report.map(|(report, _)| report);
+    if let Some(report) = &report {
+        let sources = report.sources_section();
+        if !sources.is_empty() {
+            content.push('\n');
+            content.push_str(&sources);
+        }
+        if report.compared() {
+            let synced = run_sync(job, clients, report, runs).await;
+            if let Some(section) = report.sync_section(&synced) {
+                content.push('\n');
+                content.push_str(&section);
+            }
+        }
+    }
+    let buttons = ResultButtons {
+        run_id,
+        detail: report.as_ref().is_some_and(ApiReport::compared),
+    };
+    deliver(job, clients, &content, Some(buttons)).await?;
     info!("Estimation run {} result sent to Discord", run_id);
     Ok(())
+}
+
+/// Gives each source the readings it lacks, if the caller's mode allows it and the `runs`
+/// compatible runs solve the seed. The caller's key is read only for a write to Gest'Hordes.
+async fn run_sync(
+    job: &SimulationJob,
+    clients: &Clients,
+    report: &ApiReport,
+    runs: u64,
+) -> sync::SyncReport {
+    let diagnosis = Diagnosis::new(runs, None, None);
+    let writes_gh = report.sync == Mode::On
+        && diagnosis.allows_sync()
+        && !report.reconciled.sync.to_gh.is_empty();
+    let user_key = match caller(job).filter(|_| writes_gh) {
+        Some(user) => database::get_user_key(&user, &clients.dynamodb, &clients.ssm)
+            .await
+            .unwrap_or_else(|e| {
+                error!("Could not read the key of the caller for the sync: {}", e);
+                None
+            }),
+        None => None,
+    };
+    let mut transport = HttpTransport {
+        http: &clients.http,
+        town_id: report.town_id,
+        user_key,
+    };
+    let synced = sync::sync(&report.reconciled, diagnosis, report.sync, &mut transport).await;
+    info!("Sync of town {}: {:?}", report.town_id, synced);
+    synced
+}
+
+/// The diagnosis of run `main_run`, whose reconciled readings matched no seed: each source's
+/// readings are searched alone, when they could tell something (`SourceCheck`), MHO first, each
+/// search a run of its own; the last one posts the verdict.
+struct DiagnosisRun<'a> {
+    main_run: &'a str,
+    report: &'a ApiReport,
+    started_at: u64,
+}
+
+impl DiagnosisRun<'_> {
+    fn check(&self, source: Source) -> SourceCheck {
+        self.report
+            .reconciled
+            .source_check(source, &self.report.overrides)
+    }
+
+    async fn start(&self, job: &SimulationJob, clients: &Clients) -> Result<(), Error> {
+        match self.check(Source::Mho) {
+            SourceCheck::Search(input) => self.search(job, clients, Source::Mho, None, input).await,
+            // Not searched: the outcome is known.
+            check => self.check_gh(job, clients, check.outcome(|_| false)).await,
+        }
+    }
+
+    /// Next step once MHO's outcome is known.
+    async fn check_gh(
+        &self,
+        job: &SimulationJob,
+        clients: &Clients,
+        mho: Option<bool>,
+    ) -> Result<(), Error> {
+        match self.check(Source::Gh) {
+            SourceCheck::Search(input) => self.search(job, clients, Source::Gh, mho, input).await,
+            check => {
+                let verdict = Diagnosis::new(0, mho, check.outcome(|_| false));
+                self.post(job, clients, verdict).await
+            }
+        }
+    }
+
+    async fn search(
+        &self,
+        job: &SimulationJob,
+        clients: &Clients,
+        source: Source,
+        mho: Option<bool>,
+        input: EstimationInput,
+    ) -> Result<(), Error> {
+        let suffix = match source {
+            Source::Mho => "mho",
+            Source::Gh => "gh",
+        };
+        let run_id = format!("{}-{suffix}", self.main_run);
+        let parts = estimation_parts();
+        match database::create_estimation_run(
+            &run_id,
+            parts,
+            "",
+            caller(job).as_deref(),
+            &clients.dynamodb,
+        )
+        .await
+        {
+            Ok(true) => {}
+            // Redelivered: the search is already going.
+            Ok(false) => return Ok(()),
+            Err(e) => {
+                error!("Failed to create diagnosis run {}: {}", run_id, e);
+                return interrupted_diagnosis(job, clients, self.main_run).await;
+            }
+        }
+        info!(
+            "Run {} matched no seed: searching {} readings alone ({})",
+            self.main_run, source, run_id
+        );
+        let purpose = SearchPurpose::Diagnose {
+            main_run: self.main_run.to_string(),
+            source,
+            mho,
+        };
+        send_followup_with_cancel(
+            &clients.http,
+            &job.application_id,
+            &job.token,
+            &format!(
+                "{}{}",
+                waiting_header(&purpose),
+                waiting_message(&run_id, 0, 0)
+            ),
+            &cancel_button_id(&run_id),
+        )
+        .await?;
+        fan_out(job, clients, &run_id, parts, input, purpose).await
+    }
+
+    async fn post(
+        &self,
+        job: &SimulationJob,
+        clients: &Clients,
+        verdict: Diagnosis,
+    ) -> Result<(), Error> {
+        info!("Diagnosis of run {}: {:?}", self.main_run, verdict);
+        let content = format!(
+            "{}\n-# ⏱️ {} s",
+            self.report.diagnosis_message(verdict),
+            database::seconds_since(self.started_at)
+        );
+        let buttons = ResultButtons {
+            run_id: self.main_run,
+            detail: true,
+        };
+        deliver(job, clients, &content, Some(buttons)).await
+    }
+}
+
+/// First line of the waiting message of a run that is not the main search.
+fn waiting_header(purpose: &SearchPurpose) -> String {
+    match purpose {
+        SearchPurpose::Result => String::new(),
+        SearchPurpose::Diagnose { source, .. } => {
+            format!(
+                "🔎 Aucune seed avec tous les relevés : recherche avec ceux de {source} seuls\n"
+            )
+        }
+    }
 }
 
 /// Reports the seeds part `index` has searched and, when it is this part's turn, edits the
@@ -1053,10 +1428,15 @@ async fn run_estimation_part(
 async fn show_progress(
     job: &SimulationJob,
     clients: &Clients,
-    run_id: &str,
-    index: u32,
+    part: Part<'_>,
     searched: u64,
 ) -> bool {
+    let Part {
+        run_id,
+        index,
+        purpose,
+        ..
+    } = part;
     let reported = database::report_estimation_progress(
         run_id,
         index,
@@ -1075,7 +1455,11 @@ async fn show_progress(
     };
     if let Some(edit) = progress.edit {
         let step = edit.div_ceil(EDITS_PER_PHRASE);
-        let content = waiting_message(run_id, step, progress.searched);
+        let content = format!(
+            "{}{}",
+            waiting_header(purpose),
+            waiting_message(run_id, step, progress.searched)
+        );
         // A late edit would land after the next one and show an older total.
         let edited = timeout(
             Duration::from_secs(PROGRESS_EDIT_TIMEOUT_SECS),
@@ -1111,6 +1495,7 @@ async fn main() -> Result<(), Error> {
             .expect("failed to build reqwest client"),
         sqs: aws_sdk_sqs::Client::new(&aws_config),
         dynamodb: aws_sdk_dynamodb::Client::new(&aws_config),
+        ssm: aws_sdk_ssm::Client::new(&aws_config),
         lambda: aws_sdk_lambda::Client::new(&aws_config),
         textract: aws_sdk_textract::Client::new(&aws_config),
         queue_url: std::env::var("SQS_QUEUE_URL").ok(),

@@ -78,6 +78,7 @@ jobs:
             --timeout 300 \
             --memory 2560 \
             --env-var SQS_QUEUE_URL=${{ secrets.SQS_QUEUE_URL }} \
+            --env-var USER_TABLE_NAME=UserExternalIds-dev \
             --env-var ESTIMATION_TABLE_NAME=EstimationRuns-dev \
             ${{ vars.LAMBDA_WORKER_FUNCTION_NAME || 'DebordoLambdaWorker-dev' }}
 

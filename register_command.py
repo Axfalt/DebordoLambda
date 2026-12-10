@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Script pour enregistrer les commandes slash Discord "debordo" et "register-key".
+Script pour enregistrer les commandes slash Discord ("debordo", "estimation25", "register-key"…).
 Exécuter une seule fois après avoir créé l'application Discord (ou à chaque modification de commande).
 
 Usage:
@@ -283,8 +283,25 @@ commands = [
     },
     {
         "name": "register-key",
-        "description": "Enregistre votre ExternalID MyHordes de manière sécurisée",
+        "description": "Enregistre votre ExternalID MyHordes (chiffré) : sert aussi à lire vos relevés Gest'Hordes",
         "options": []
+    },
+    {
+        "name": "estimation25-sync",
+        "description": "Copie par /estimation25 des relevés manquants entre MyHordes Optimizer et Gest'Hordes",
+        "options": [
+            {
+                "name": "mode",
+                "description": "off : jamais, dry : simulation (défaut), on : écrit une fois la seed trouvée",
+                "type": 3,  # STRING
+                "required": True,
+                "choices": [
+                    {"name": "off (désactivée)", "value": "off"},
+                    {"name": "dry (simulation)", "value": "dry"},
+                    {"name": "on (écrit)", "value": "on"}
+                ]
+            }
+        ]
     }
 ]
 
