@@ -338,6 +338,82 @@ impl Reconciled {
         )
     }
 
+    /// The comparison, one line per percentage:
+    ///
+    /// ```text
+    /// Relevés           %    MHO          GH           Statut
+    /// tour de guet J17  42   3712 - 4507  —            MHO seul → GH
+    /// tour de guet J17  46   3712 - 4494  3700 - 4494  ✗ conflit, GH incohérent
+    /// ```
+    #[must_use]
+    pub fn table(&self) -> String {
+        let short = |source: Source| match source {
+            Source::Mho => "MHO",
+            Source::Gh => "GH",
+        };
+        let value = |r: Option<Reading>| {
+            r.map_or_else(|| "—".to_string(), |r| format!("{} - {}", r.min, r.max))
+        };
+        let planned = |line: &Line, to: Source| {
+            let list = match to {
+                Source::Mho => &self.sync.to_mho,
+                Source::Gh => &self.sync.to_gh,
+            };
+            line.used.is_some_and(|r| list.contains(&(line.sheet, r)))
+        };
+        let status = |line: &Line| -> String {
+            let left_out = if line.used.is_none() {
+                ", écarté"
+            } else {
+                ""
+            };
+            match line.status {
+                Status::Agree => format!("✓{left_out}"),
+                Status::Only(source) => {
+                    let to = if planned(line, source.other()) {
+                        format!(" → {}", short(source.other()))
+                    } else {
+                        String::new()
+                    };
+                    format!("{} seul{left_out}{to}", short(source))
+                }
+                Status::Conflict {
+                    likely_wrong: Some(source),
+                } => format!("✗ conflit, {} incohérent", short(source)),
+                Status::Conflict { likely_wrong: None } => "✗ conflit, écarté".to_string(),
+                Status::Rejected => "✗ invalide".to_string(),
+            }
+        };
+        let rows: Vec<[String; 5]> =
+            std::iter::once(["Relevés", "%", "MHO", "GH", "Statut"].map(String::from))
+                .chain(self.lines.iter().map(|l| {
+                    [
+                        l.sheet.to_string(),
+                        l.pct.to_string(),
+                        value(l.mho),
+                        value(l.gh),
+                        status(l),
+                    ]
+                }))
+                .collect();
+        let mut widths = [0; 4];
+        for row in &rows {
+            for (width, cell) in widths.iter_mut().zip(row) {
+                *width = (*width).max(cell.chars().count());
+            }
+        }
+        let mut out = String::new();
+        for row in &rows {
+            for (cell, width) in row[..4].iter().zip(widths) {
+                out.push_str(cell);
+                out.push_str(&" ".repeat(width - cell.chars().count() + 2));
+            }
+            out.push_str(&row[4]);
+            out.push('\n');
+        }
+        out
+    }
+
     fn valid(&self, sheet: Sheet, source: Source) -> Vec<Reading> {
         self.lines
             .iter()
@@ -388,16 +464,17 @@ impl Reconciled {
         }
     }
 
-    /// [`Diagnosis`] of the readings, `search` giving the compatible runs an input leaves
-    /// ([`Estimate::seed_count`](crate::Estimate::seed_count), 0 when it finds none). Only when the
-    /// reconciled input finds none does it search a source's readings alone (see
-    /// [`source_check`](Self::source_check)): at most 2 extra searches.
+    /// [`Diagnosis`] of the readings once the search on [`input`](Self::input) left `runs`
+    /// compatible runs ([`Estimate::seed_count`](crate::Estimate::seed_count), 0 when it found
+    /// none). Only then does it search a source's readings alone (see
+    /// [`source_check`](Self::source_check)), `search` giving the runs an input leaves: at most
+    /// 2 extra searches.
     pub fn diagnose(
         &self,
         overrides: &InputOverrides,
+        runs: u64,
         mut search: impl FnMut(&EstimationInput) -> u64,
     ) -> Diagnosis {
-        let runs = self.input(overrides).map_or(0, |input| search(&input));
         if runs > 0 {
             return Diagnosis::new(runs, None, None);
         }
@@ -612,7 +689,7 @@ fn side(
 
 /// Whether two readings of one sheet can share an offset path: the higher percentage's bounds lie
 /// within the lower one's.
-fn nested(a: &Reading, b: &Reading) -> bool {
+pub(crate) fn nested(a: &Reading, b: &Reading) -> bool {
     let (lo, hi) = if a.pct <= b.pct { (a, b) } else { (b, a) };
     lo.min <= hi.min && lo.max >= hi.max
 }
@@ -1051,14 +1128,15 @@ mod tests {
     }
 
     #[test]
-    fn test_consistent_readings_need_one_search() {
+    fn test_solved_seed_needs_no_other_search() {
         let rec = split_j17(|_, _| {});
         let mut searches = 0;
-        let diagnosis = rec.diagnose(&j17_overrides(), |input| {
+        let o = j17_overrides();
+        let diagnosis = rec.diagnose(&o, j17_runs(&rec.input(&o).unwrap()), |input| {
             searches += 1;
             j17_runs(input)
         });
-        assert_eq!((diagnosis, searches), (Diagnosis::Solved, 1));
+        assert_eq!((diagnosis, searches), (Diagnosis::Solved, 0));
         assert!(diagnosis.allows_sync());
     }
 
@@ -1072,11 +1150,11 @@ mod tests {
 
         let o = j17_overrides();
         let mut searches = 0;
-        let diagnosis = rec.diagnose(&o, |input| {
+        let diagnosis = rec.diagnose(&o, j17_runs(&rec.input(&o).unwrap()), |input| {
             searches += 1;
             j17_runs(input)
         });
-        assert_eq!((diagnosis, searches), (Diagnosis::Wrong(Source::Gh), 3));
+        assert_eq!((diagnosis, searches), (Diagnosis::Wrong(Source::Gh), 2));
         assert!(!diagnosis.allows_sync());
         assert_eq!(
             diagnosis.to_string(),
@@ -1110,11 +1188,11 @@ mod tests {
         ));
 
         let mut searches = 0;
-        let diagnosis = rec.diagnose(&o, |input| {
+        let diagnosis = rec.diagnose(&o, j17_runs(&rec.input(&o).unwrap()), |input| {
             searches += 1;
             j17_runs(input)
         });
-        assert_eq!((diagnosis, searches), (Diagnosis::Wrong(Source::Gh), 2));
+        assert_eq!((diagnosis, searches), (Diagnosis::Wrong(Source::Gh), 1));
     }
 
     /// Both sources hold the same readings: their searches alone would be the reconciled one.
@@ -1138,11 +1216,11 @@ mod tests {
         );
 
         let mut searches = 0;
-        let diagnosis = rec.diagnose(&o, |input| {
+        let diagnosis = rec.diagnose(&o, j17_runs(&rec.input(&o).unwrap()), |input| {
             searches += 1;
             j17_runs(input)
         });
-        assert_eq!((diagnosis, searches), (Diagnosis::Inconsistent, 1));
+        assert_eq!((diagnosis, searches), (Diagnosis::Inconsistent, 0));
     }
 
     /// 8 distinct percentages are enough to search; a percentage read on both the watchtower and
@@ -1176,7 +1254,11 @@ mod tests {
             shift_max(gh_today, 50, 1);
         });
         assert_eq!(rec.issues, Vec::new());
-        let diagnosis = rec.diagnose(&j17_overrides(), j17_runs);
+        let diagnosis = rec.diagnose(
+            &j17_overrides(),
+            j17_runs(&rec.input(&j17_overrides()).unwrap()),
+            j17_runs,
+        );
         assert_eq!(diagnosis, Diagnosis::Inconsistent);
     }
 
@@ -1214,13 +1296,13 @@ mod tests {
     fn test_unsolved_seed_stops_the_sync() {
         let rec = split_j17(|_, _| {});
         let mut searches = 0;
-        let diagnosis = rec.diagnose(&j17_overrides(), |_| {
+        let diagnosis = rec.diagnose(&j17_overrides(), 12, |_| {
             searches += 1;
-            12
+            1
         });
         assert_eq!(
             (diagnosis, searches),
-            (Diagnosis::Consistent { runs: 12 }, 1)
+            (Diagnosis::Consistent { runs: 12 }, 0)
         );
         assert!(!diagnosis.allows_sync());
         assert_eq!(
@@ -1591,6 +1673,29 @@ mod tests {
         // MHO is in doubt: its 33 % stays off GH.
         assert!(rec.sync.to_gh.is_empty());
         assert_eq!(rec.input(&o).unwrap().readings, good);
+    }
+
+    #[test]
+    fn test_table() {
+        let agreed = j17_today(&[42, 50]);
+        let (mho_46, gh_46) = (r(46, 3712, 4494), r(46, 3700, 4494));
+        let attack = mho(17, &[agreed[0], mho_46, agreed[1], r(58, 3763, 4449)], &[]);
+        let gh_state = gh(
+            17,
+            &[agreed[0], gh_46, agreed[1], r(63, 3791, 4449)],
+            &[],
+            &[],
+        );
+        let rec = reconcile(17, Some(&attack), None, Some(&gh_state), &no_overrides());
+        assert_eq!(
+            rec.table(),
+            "Relevés           %   MHO          GH           Statut\n\
+             tour de guet J17  42  3712 - 4507  3712 - 4507  ✓\n\
+             tour de guet J17  46  3712 - 4494  3700 - 4494  ✗ conflit, GH incohérent\n\
+             tour de guet J17  50  3740 - 4472  3740 - 4472  ✓\n\
+             tour de guet J17  58  3763 - 4449  —            MHO seul → GH\n\
+             tour de guet J17  63  —            3791 - 4449  GH seul\n"
+        );
     }
 
     #[test]
