@@ -263,9 +263,14 @@ Writing to other people's data needs a stronger check than local rules.
       2 extra fan-outs, only in that case.
       → `Reconciled::source_input(source)` (that source's valid readings, nesting not checked) and
       `Diagnosis::new(reconciled, mho, gh)`: `Consistent`, `Wrong(source)`, `Disagree` (each alone
-      finds seeds, not together) or `Inconsistent`. A source input equal to the reconciled one is
-      not searched again. `Reconciled::diagnose(overrides, search)` does it all for a caller that
-      can search synchronously (the CLI); the bot plans the fan-outs from `source_input`.
+      finds seeds, not together) or `Inconsistent`.
+      A source's readings are searched alone (`Reconciled::source_check`) only if:
+      1. they differ from the reconciled readings (otherwise they find no seed either);
+      2. they span **more than 7 distinct percentages** (`MIN_SOLVING_READINGS = 8`): fewer can't
+         pin the seed, so their search finds seeds whatever the values and proves nothing. Such a
+         source's outcome stays unknown, not clean.
+      `Reconciled::diagnose(overrides, search)` does it all for a caller that can search
+      synchronously (the CLI); the bot plans the fan-outs from `source_check`.
 - [ ] **Optional, exact verdict** (not done: the search would have to record the seed, not only
       count it per window): when exactly one seed remains, keep its window (seed, initial
       offsets, targets) in the `Summary`. Today `Summary` only keeps the count, since #16. Replay

@@ -365,26 +365,75 @@ impl Reconciled {
         )
     }
 
+    /// How the diagnosis checks `source`'s readings alone once [`input`](Self::input) finds no
+    /// seed: searched only when they differ from the reconciled ones and could pin the seed.
+    #[must_use]
+    pub fn source_check(&self, source: Source, overrides: &InputOverrides) -> SourceCheck {
+        let Ok(own) = self.source_input(source, overrides) else {
+            return SourceCheck::TooFew;
+        };
+        if self.input(overrides).as_ref() == Ok(&own) {
+            return SourceCheck::SameAsReconciled;
+        }
+        let pcts: BTreeSet<u32> = own
+            .readings
+            .iter()
+            .chain(&own.planner)
+            .map(|r| r.pct)
+            .collect();
+        if pcts.len() < MIN_SOLVING_READINGS {
+            SourceCheck::TooFew
+        } else {
+            SourceCheck::Search(own)
+        }
+    }
+
     /// [`Diagnosis`] of the readings, `search` telling whether an input finds a seed. Only when the
-    /// reconciled input finds none does it search each source's input, and only if that input
-    /// differs from the reconciled one: at most 2 extra searches.
+    /// reconciled input finds none does it search a source's readings alone (see
+    /// [`source_check`](Self::source_check)): at most 2 extra searches.
     pub fn diagnose(
         &self,
         overrides: &InputOverrides,
         mut search: impl FnMut(&EstimationInput) -> bool,
     ) -> Diagnosis {
-        let input = self.input(overrides).ok();
-        let found = input.as_ref().is_some_and(&mut search);
-        if found {
+        if self.input(overrides).is_ok_and(|input| search(&input)) {
             return Diagnosis::Consistent;
         }
-        let mut alone = |source| {
-            let own = self.source_input(source, overrides).ok()?;
-            Some(input.as_ref() != Some(&own) && search(&own))
-        };
-        let mho = alone(Source::Mho);
-        let gh = alone(Source::Gh);
+        let mho = self
+            .source_check(Source::Mho, overrides)
+            .outcome(&mut search);
+        let gh = self
+            .source_check(Source::Gh, overrides)
+            .outcome(&mut search);
         Diagnosis::new(false, mho, gh)
+    }
+}
+
+/// Distinct percentages a source's readings need for its search alone to pin the seed: with
+/// fewer, it finds seeds whatever their values, so it proves nothing.
+pub const MIN_SOLVING_READINGS: usize = 8;
+
+/// What the diagnosis does with one source's readings once the reconciled ones find no seed.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SourceCheck {
+    /// They are the reconciled readings: they find no seed either, without searching again.
+    SameAsReconciled,
+    /// Fewer than [`MIN_SOLVING_READINGS`] distinct percentages: not searched, the outcome stays
+    /// unknown.
+    TooFew,
+    /// A search to run on them alone.
+    Search(EstimationInput),
+}
+
+impl SourceCheck {
+    /// Whether these readings alone find a seed, `None` when unknown. `search` only runs for
+    /// [`SourceCheck::Search`].
+    pub fn outcome(&self, search: impl FnOnce(&EstimationInput) -> bool) -> Option<bool> {
+        match self {
+            SourceCheck::SameAsReconciled => Some(false),
+            SourceCheck::TooFew => None,
+            SourceCheck::Search(input) => Some(search(input)),
+        }
     }
 }
 
@@ -417,15 +466,14 @@ pub enum Diagnosis {
     /// Each source's readings alone find seeds, but not together: one of them holds a wrong
     /// reading.
     Disagree,
-    /// No seed replays the readings, even source by source: wrong readings on both sides, or wrong
-    /// settings (day, red souls).
+    /// No seed replays the readings, and no source's readings alone could be shown to: a wrong
+    /// reading, or wrong settings (day, red souls).
     Inconsistent,
 }
 
 impl Diagnosis {
-    /// `reconciled`: whether [`Reconciled::input`] finds a seed. `mho` / `gh`: whether
-    /// [`Reconciled::source_input`] does, `None` when that source holds no reading of the attack.
-    /// A source input equal to the reconciled one needs no search: its outcome is `reconciled`.
+    /// `reconciled`: whether [`Reconciled::input`] finds a seed. `mho` / `gh`: whether that
+    /// source's readings alone do ([`SourceCheck::outcome`]), `None` when they weren't searched.
     #[must_use]
     pub fn new(reconciled: bool, mho: Option<bool>, gh: Option<bool>) -> Self {
         match (reconciled, mho, gh) {
@@ -459,8 +507,8 @@ impl fmt::Display for Diagnosis {
                  réunis : l'un des deux contient un relevé faux. Synchro annulée.",
             ),
             Diagnosis::Inconsistent => f.write_str(
-                "aucune seed ne reproduit ces relevés, même source par source : vérifiez le jour \
-                 et les âmes rouges. Synchro annulée.",
+                "aucune seed ne reproduit ces relevés : vérifiez les relevés, le jour et les âmes \
+                 rouges. Synchro annulée.",
             ),
         }
     }
@@ -1023,6 +1071,89 @@ mod tests {
             "Gest'Hordes contient un relevé faux : les relevés MHO seuls donnent des seeds, pas \
              avec les siens. Synchro annulée."
         );
+    }
+
+    /// GH holds 7 readings, one of them wrong: too few to pin the seed alone, so only MHO's
+    /// readings are searched again, and they clear MHO.
+    #[test]
+    fn test_source_with_too_few_readings_is_not_searched() {
+        let parsed = parse_text(J17);
+        let gh_pcts = [50, 58, 67, 75, 83, 92, 100];
+        let (mut gh_today, mho_today): (Vec<Reading>, Vec<Reading>) = parsed
+            .readings
+            .iter()
+            .partition(|r| gh_pcts.contains(&r.pct));
+        // Still nested between MHO's 46 % (max 4494) and 54 % (max 4449).
+        shift_max(&mut gh_today, 50, 1);
+        let attack = mho(17, &mho_today, &[]);
+        let eve = mho(16, &[], &parsed.planner);
+        let gh_state = gh(17, &gh_today, &[], &[]);
+        let o = j17_overrides();
+        let rec = reconcile(17, Some(&attack), Some(&eve), Some(&gh_state), &o);
+        assert_eq!(rec.issues, Vec::new());
+        assert_eq!(rec.source_check(Source::Gh, &o), SourceCheck::TooFew);
+        assert!(matches!(
+            rec.source_check(Source::Mho, &o),
+            SourceCheck::Search(_)
+        ));
+
+        let mut searches = 0;
+        let diagnosis = rec.diagnose(&o, |input| {
+            searches += 1;
+            finds_j17_seed(input)
+        });
+        assert_eq!((diagnosis, searches), (Diagnosis::Wrong(Source::Gh), 2));
+    }
+
+    /// Both sources hold the same readings: their searches alone would be the reconciled one.
+    #[test]
+    fn test_same_readings_on_both_sides_are_not_searched_again() {
+        let parsed = parse_text(J17);
+        let mut today = parsed.readings.clone();
+        shift_max(&mut today, 50, 1);
+        let attack = mho(17, &today, &[]);
+        let eve = mho(16, &[], &parsed.planner);
+        let gh_state = gh(17, &today, &[], &parsed.planner);
+        let o = j17_overrides();
+        let rec = reconcile(17, Some(&attack), Some(&eve), Some(&gh_state), &o);
+        assert_eq!(
+            rec.source_check(Source::Mho, &o),
+            SourceCheck::SameAsReconciled
+        );
+        assert_eq!(
+            rec.source_check(Source::Gh, &o),
+            SourceCheck::SameAsReconciled
+        );
+
+        let mut searches = 0;
+        let diagnosis = rec.diagnose(&o, |input| {
+            searches += 1;
+            finds_j17_seed(input)
+        });
+        assert_eq!((diagnosis, searches), (Diagnosis::Inconsistent, 1));
+    }
+
+    /// 8 distinct percentages are enough to search; a percentage read on both the watchtower and
+    /// the eve planner counts once.
+    #[test]
+    fn test_readings_needed_to_search_a_source_alone() {
+        let today = j17_today(&[33, 42, 46, 50, 54, 58, 63, 67]);
+        let planner_33 = r(33, 3660, 4560);
+        let o = no_overrides();
+        let check = |gh_today: &[Reading], veille: &[Reading]| {
+            let attack = mho(17, &[r(100, 3869, 4218)], &[]);
+            let gh_state = gh(17, gh_today, &[], veille);
+            reconcile(17, Some(&attack), None, Some(&gh_state), &o).source_check(Source::Gh, &o)
+        };
+        assert!(matches!(check(&today, &[]), SourceCheck::Search(_)));
+        assert_eq!(check(&today[..7], &[]), SourceCheck::TooFew);
+        assert_eq!(check(&today[..7], &[planner_33]), SourceCheck::TooFew);
+        assert!(matches!(
+            check(&today[..7], &[r(0, 3460, 4640)]),
+            SourceCheck::Search(_)
+        ));
+        let mho_only = reconcile(17, Some(&mho(17, &today, &[])), None, None, &o);
+        assert_eq!(mho_only.source_check(Source::Gh, &o), SourceCheck::TooFew);
     }
 
     #[test]
