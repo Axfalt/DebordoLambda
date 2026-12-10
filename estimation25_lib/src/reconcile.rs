@@ -388,24 +388,25 @@ impl Reconciled {
         }
     }
 
-    /// [`Diagnosis`] of the readings, `search` telling whether an input finds a seed. Only when the
+    /// [`Diagnosis`] of the readings, `search` giving the compatible runs an input leaves
+    /// ([`Estimate::seed_count`](crate::Estimate::seed_count), 0 when it finds none). Only when the
     /// reconciled input finds none does it search a source's readings alone (see
     /// [`source_check`](Self::source_check)): at most 2 extra searches.
     pub fn diagnose(
         &self,
         overrides: &InputOverrides,
-        mut search: impl FnMut(&EstimationInput) -> bool,
+        mut search: impl FnMut(&EstimationInput) -> u64,
     ) -> Diagnosis {
-        if self.input(overrides).is_ok_and(|input| search(&input)) {
-            return Diagnosis::Consistent;
+        let runs = self.input(overrides).map_or(0, |input| search(&input));
+        if runs > 0 {
+            return Diagnosis::new(runs, None, None);
         }
+        let mut finds = |input: &EstimationInput| search(input) > 0;
         let mho = self
             .source_check(Source::Mho, overrides)
-            .outcome(&mut search);
-        let gh = self
-            .source_check(Source::Gh, overrides)
-            .outcome(&mut search);
-        Diagnosis::new(false, mho, gh)
+            .outcome(&mut finds);
+        let gh = self.source_check(Source::Gh, overrides).outcome(&mut finds);
+        Diagnosis::new(0, mho, gh)
     }
 }
 
@@ -454,12 +455,15 @@ impl Line {
     }
 }
 
-/// What the seed searches say about the readings. Readings that some seed replays are
-/// consistent: only then may the sync spread them.
+/// What the seed searches say about the readings. The sync only spreads readings once they
+/// solve the seed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Diagnosis {
-    /// The reconciled readings find seeds.
-    Consistent,
+    /// The reconciled readings leave one compatible run: the seed is solved.
+    Solved,
+    /// The reconciled readings are consistent but leave several runs: no sync until the seed is
+    /// solved.
+    Consistent { runs: u64 },
     /// The other source's readings alone find seeds, but not with this source's: it holds a wrong
     /// reading.
     Wrong(Source),
@@ -472,30 +476,36 @@ pub enum Diagnosis {
 }
 
 impl Diagnosis {
-    /// `reconciled`: whether [`Reconciled::input`] finds a seed. `mho` / `gh`: whether that
-    /// source's readings alone do ([`SourceCheck::outcome`]), `None` when they weren't searched.
+    /// `reconciled`: compatible runs [`Reconciled::input`] leaves ([`Summary::seeds`](crate::Summary),
+    /// 0 when it finds none). `mho` / `gh`: whether that source's readings alone find a seed
+    /// ([`SourceCheck::outcome`]), `None` when they weren't searched.
     #[must_use]
-    pub fn new(reconciled: bool, mho: Option<bool>, gh: Option<bool>) -> Self {
+    pub fn new(reconciled: u64, mho: Option<bool>, gh: Option<bool>) -> Self {
         match (reconciled, mho, gh) {
-            (true, _, _) => Diagnosis::Consistent,
-            (false, Some(true), Some(true)) => Diagnosis::Disagree,
-            (false, Some(true), _) => Diagnosis::Wrong(Source::Gh),
-            (false, _, Some(true)) => Diagnosis::Wrong(Source::Mho),
-            (false, _, _) => Diagnosis::Inconsistent,
+            (1, _, _) => Diagnosis::Solved,
+            (runs @ 2.., _, _) => Diagnosis::Consistent { runs },
+            (0, Some(true), Some(true)) => Diagnosis::Disagree,
+            (0, Some(true), _) => Diagnosis::Wrong(Source::Gh),
+            (0, _, Some(true)) => Diagnosis::Wrong(Source::Mho),
+            (0, _, _) => Diagnosis::Inconsistent,
         }
     }
 
-    /// The sync only writes readings that some seed replays.
+    /// The sync only writes readings that solve the seed.
     #[must_use]
     pub fn allows_sync(self) -> bool {
-        self == Diagnosis::Consistent
+        self == Diagnosis::Solved
     }
 }
 
 impl fmt::Display for Diagnosis {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Diagnosis::Consistent => f.write_str("relevés cohérents"),
+            Diagnosis::Solved => f.write_str("seed trouvée"),
+            Diagnosis::Consistent { runs } => write!(
+                f,
+                "{runs} runs compatibles, seed pas encore trouvée : pas de synchro."
+            ),
             Diagnosis::Wrong(source) => write!(
                 f,
                 "{source} contient un relevé faux : les relevés {} seuls donnent des seeds, pas \
@@ -1011,11 +1021,13 @@ mod tests {
         )
     }
 
-    /// Whether `input` finds the J17 day's seed, `0x9e76c676` (the only one searched).
-    fn finds_j17_seed(input: &EstimationInput) -> bool {
+    /// Compatible runs `input` leaves among the J17 day's seed, `0x9e76c676` (the only one
+    /// searched).
+    fn j17_runs(input: &EstimationInput) -> u64 {
         let progress = std::sync::atomic::AtomicU64::new(0);
         let conf = EstimConf::default();
-        crate::estimate(input, &conf, 0x9e76_c676..=0x9e76_c676, &progress).is_ok()
+        crate::estimate(input, &conf, 0x9e76_c676..=0x9e76_c676, &progress)
+            .map_or(0, |estimate| estimate.seed_count())
     }
 
     /// Adds `delta` to the max of the reading at `pct`.
@@ -1044,9 +1056,9 @@ mod tests {
         let mut searches = 0;
         let diagnosis = rec.diagnose(&j17_overrides(), |input| {
             searches += 1;
-            finds_j17_seed(input)
+            j17_runs(input)
         });
-        assert_eq!((diagnosis, searches), (Diagnosis::Consistent, 1));
+        assert_eq!((diagnosis, searches), (Diagnosis::Solved, 1));
         assert!(diagnosis.allows_sync());
     }
 
@@ -1062,7 +1074,7 @@ mod tests {
         let mut searches = 0;
         let diagnosis = rec.diagnose(&o, |input| {
             searches += 1;
-            finds_j17_seed(input)
+            j17_runs(input)
         });
         assert_eq!((diagnosis, searches), (Diagnosis::Wrong(Source::Gh), 3));
         assert!(!diagnosis.allows_sync());
@@ -1100,7 +1112,7 @@ mod tests {
         let mut searches = 0;
         let diagnosis = rec.diagnose(&o, |input| {
             searches += 1;
-            finds_j17_seed(input)
+            j17_runs(input)
         });
         assert_eq!((diagnosis, searches), (Diagnosis::Wrong(Source::Gh), 2));
     }
@@ -1128,7 +1140,7 @@ mod tests {
         let mut searches = 0;
         let diagnosis = rec.diagnose(&o, |input| {
             searches += 1;
-            finds_j17_seed(input)
+            j17_runs(input)
         });
         assert_eq!((diagnosis, searches), (Diagnosis::Inconsistent, 1));
     }
@@ -1164,7 +1176,7 @@ mod tests {
             shift_max(gh_today, 50, 1);
         });
         assert_eq!(rec.issues, Vec::new());
-        let diagnosis = rec.diagnose(&j17_overrides(), finds_j17_seed);
+        let diagnosis = rec.diagnose(&j17_overrides(), j17_runs);
         assert_eq!(diagnosis, Diagnosis::Inconsistent);
     }
 
@@ -1196,22 +1208,46 @@ mod tests {
         );
     }
 
+    /// Readings that leave several runs are consistent, but nothing is synced until the seed is
+    /// solved, and no source is searched alone.
+    #[test]
+    fn test_unsolved_seed_stops_the_sync() {
+        let rec = split_j17(|_, _| {});
+        let mut searches = 0;
+        let diagnosis = rec.diagnose(&j17_overrides(), |_| {
+            searches += 1;
+            12
+        });
+        assert_eq!(
+            (diagnosis, searches),
+            (Diagnosis::Consistent { runs: 12 }, 1)
+        );
+        assert!(!diagnosis.allows_sync());
+        assert_eq!(
+            diagnosis.to_string(),
+            "12 runs compatibles, seed pas encore trouvée : pas de synchro."
+        );
+    }
+
     #[test]
     fn test_diagnosis_outcomes() {
-        use Diagnosis::{Consistent, Disagree, Inconsistent, Wrong};
+        use Diagnosis::{Consistent, Disagree, Inconsistent, Solved, Wrong};
         let cases = [
-            ((true, None, None), Consistent),
-            ((true, Some(false), Some(false)), Consistent),
-            ((false, Some(true), Some(true)), Disagree),
-            ((false, Some(true), Some(false)), Wrong(Source::Gh)),
-            ((false, Some(true), None), Wrong(Source::Gh)),
-            ((false, Some(false), Some(true)), Wrong(Source::Mho)),
-            ((false, Some(false), Some(false)), Inconsistent),
-            ((false, None, Some(false)), Inconsistent),
-            ((false, None, None), Inconsistent),
+            ((1, None, None), Solved),
+            ((2, None, None), Consistent { runs: 2 }),
+            ((3, Some(false), Some(false)), Consistent { runs: 3 }),
+            ((0, Some(true), Some(true)), Disagree),
+            ((0, Some(true), Some(false)), Wrong(Source::Gh)),
+            ((0, Some(true), None), Wrong(Source::Gh)),
+            ((0, Some(false), Some(true)), Wrong(Source::Mho)),
+            ((0, Some(false), Some(false)), Inconsistent),
+            ((0, None, Some(false)), Inconsistent),
+            ((0, None, None), Inconsistent),
         ];
         for ((reconciled, mho, gh), expected) in cases {
-            assert_eq!(Diagnosis::new(reconciled, mho, gh), expected);
+            let diagnosis = Diagnosis::new(reconciled, mho, gh);
+            assert_eq!(diagnosis, expected);
+            assert_eq!(diagnosis.allows_sync(), reconciled == 1);
         }
     }
 

@@ -254,16 +254,17 @@ pub fn reconcile(day: i64, mode: AttackMode, mho_today: Option<&MhoEstimations>,
 
 Writing to other people's data needs a stronger check than local rules.
 
-- [x] **Gate**: run the sync only if the search on the reconciled input finds **at least one
-      seed**. A set of readings that some seed reproduces is consistent.
-      → `Diagnosis::allows_sync()` (only `Consistent`).
+- [x] **Gate**: run the sync only once the reconciled input **solves the seed**: exactly one
+      compatible run, the case where the result shows no "N runs compatibles".
+      → `Diagnosis::allows_sync()` (only `Solved`). Several runs give `Consistent { runs }`: no
+      sync yet, and no diagnosis needed.
 - [x] **Diagnosis**: if the reconciled input finds **zero seeds**, re-run the search with MHO only
       and with GH only. A source that alone finds seeds while the merged set doesn't means the
       other source holds a wrong reading. Report it as an error and skip the sync. This costs up to
       2 extra fan-outs, only in that case.
       → `Reconciled::source_input(source)` (that source's valid readings, nesting not checked) and
-      `Diagnosis::new(reconciled, mho, gh)`: `Consistent`, `Wrong(source)`, `Disagree` (each alone
-      finds seeds, not together) or `Inconsistent`.
+      `Diagnosis::new(runs, mho, gh)`: `Solved`, `Consistent { runs }`, `Wrong(source)`,
+      `Disagree` (each alone finds seeds, not together) or `Inconsistent`.
       A source's readings are searched alone (`Reconciled::source_check`) only if:
       1. they differ from the reconciled readings (otherwise they find no seed either);
       2. they span **more than 7 distinct percentages** (`MIN_SOLVING_READINGS = 8`): fewer can't
