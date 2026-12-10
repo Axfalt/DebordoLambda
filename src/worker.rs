@@ -1233,7 +1233,18 @@ async fn finish_run(
         .and_then(|summary| Ok((estimation25_lib::observations(input)?, summary)));
     let (summary, observations) = match estimate {
         Ok((observations, summary)) => (summary, observations),
-        Err(e) => return deliver(job, clients, &format!("❌ Erreur : {e}"), None).await,
+        Err(e) => {
+            // What was read, and the issues, explain the failure.
+            let mut content = format!("❌ Erreur : {e}");
+            if let Some((report, _)) = &report {
+                let sources = report.sources_section();
+                if !sources.is_empty() {
+                    content.push('\n');
+                    content.push_str(&sources);
+                }
+            }
+            return deliver(job, clients, &content, None).await;
+        }
     };
     let mut content = format!(
         "{}\n-# ⏱️ {ESTIMATION_SEEDS} runs testées en {} s",
