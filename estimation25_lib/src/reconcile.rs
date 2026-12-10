@@ -239,7 +239,7 @@ impl fmt::Display for Issue {
             } => {
                 write!(f, "{} % ({sheet}) : {source} {} - {}", r.pct, r.min, r.max)?;
                 match reason {
-                    Invalid::Percent => f.write_str(", pourcentage impossible"),
+                    Invalid::Percent => f.write_str(", valeur et pourcentages incompatibles"),
                     Invalid::MinAboveMax => f.write_str(", min > max"),
                     Invalid::OutOfBounds => {
                         write!(f, ", hors des bornes du J{}", sheet.attack_day())
@@ -1449,6 +1449,17 @@ mod tests {
         assert_eq!(
             invalid.to_string(),
             "8 % (planificateur J16) : MHO 3501 - 4620, pas un multiple de 20"
+        );
+        let percent = Issue::Invalid {
+            source: Source::Gh,
+            sheet,
+            reading: r(40, 3740, 4472),
+            reason: Invalid::Percent,
+        };
+        assert_eq!(
+            percent.to_string(),
+            "40 % (tour de guet J17) : Gest'Hordes 3740 - 4472, valeur et pourcentages \
+             incompatibles"
         );
     }
 
