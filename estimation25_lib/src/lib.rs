@@ -10,6 +10,7 @@ pub mod mho;
 pub mod parse;
 pub mod reconcile;
 pub mod seed;
+pub mod sync;
 
 pub use engine::{AttackMode, EstimConf, HiddenTarget};
 pub use format::format_summary;
