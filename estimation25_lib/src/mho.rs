@@ -1,11 +1,16 @@
 //! Watchtower readings collected by `MyHordes` Optimizer (MHO). The payload of `day` holds the
 //! readings of that day's attack (`estim`) and the J+1 readings of the next one (`planif`), so one
 //! attack needs two payloads (see [`attack_input`]). HTTP is left to the callers.
+//!
+//! A write (`POST`) sends a whole payload, so [`MhoEstimations`] keeps every field it read, and
+//! [`MhoEstimations::with_added`] only fills percentages that hold no reading yet.
 
+use crate::engine::rounds_for_percent;
 use crate::inference::{EstimationError, EstimationInput, Reading};
-use crate::parse::{InputOverrides, ParsedText};
-use serde::Deserialize;
+use crate::parse::{InputOverrides, fetched_input};
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::fmt;
 
 pub const MHO_API: &str = "https://api.myhordesoptimizer.fr";
 /// MHO rejects requests without an origin (`No Mho-Origin ...`, HTTP 400).
@@ -17,14 +22,20 @@ pub fn estimations_url(day: i64, town_id: i64) -> String {
     format!("{MHO_API}/AttaqueEstimation/Estimations/{day}?townId={town_id}")
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+/// URL that saves a whole payload ([`MhoEstimations::to_json`]) of `town_id`.
+#[must_use]
+pub fn post_url(town_id: i64) -> String {
+    format!("{MHO_API}/AttaqueEstimation/Estimations?townId={town_id}")
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MhoValue {
     pub min: i64,
     pub max: i64,
 }
 
 /// `EstimationRequestDto`: what the watchtower showed on `day`.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MhoEstimations {
     pub day: i64,
     /// Readings of the attack of `day`, taken on `day` (`EstimationsDto`).
@@ -33,6 +44,67 @@ pub struct MhoEstimations {
     /// J+1 readings of the attack of `day + 1`, taken on `day`.
     #[serde(default)]
     pub planif: BTreeMap<String, Option<MhoValue>>,
+    /// Every other field (`estimSouls`, `planifSouls`, `estimSpaLevel`, `planifSpaLevel`, …),
+    /// unused here but sent back as read by a write.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MhoError {
+    /// No number of citizens displays this percentage, so MHO has no key for it.
+    InvalidPercent(u32),
+    /// The payload already holds another reading at this percentage.
+    Occupied { existing: Reading, new: Reading },
+}
+
+impl fmt::Display for MhoError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            MhoError::InvalidPercent(pct) => write!(f, "pourcentage {pct}% inconnu de MHO."),
+            MhoError::Occupied { existing, new } => write!(
+                f,
+                "MHO a déjà {} - {} à {}%, {} - {} n'est pas écrit.",
+                existing.min, existing.max, existing.pct, new.min, new.max
+            ),
+        }
+    }
+}
+
+impl std::error::Error for MhoError {}
+
+fn key(pct: u32) -> String {
+    format!("_{pct}")
+}
+
+/// Adds `readings` to the empty keys of `values`, leaving every existing reading as it is.
+fn add(
+    values: &mut BTreeMap<String, Option<MhoValue>>,
+    readings: &[Reading],
+) -> Result<(), MhoError> {
+    for &new in readings {
+        if rounds_for_percent(new.pct).is_none() {
+            return Err(MhoError::InvalidPercent(new.pct));
+        }
+        let value = MhoValue {
+            min: new.min,
+            max: new.max,
+        };
+        let slot = values.entry(key(new.pct)).or_insert(None);
+        match *slot {
+            None => *slot = Some(value),
+            Some(v) if v == value => {}
+            Some(v) => {
+                let existing = Reading {
+                    pct: new.pct,
+                    min: v.min,
+                    max: v.max,
+                };
+                return Err(MhoError::Occupied { existing, new });
+            }
+        }
+    }
+    Ok(())
 }
 
 /// `{"_33": {"min": 2047, "max": 2749}, "_38": null, …}` → readings sorted by percentage.
@@ -59,6 +131,26 @@ impl MhoEstimations {
     /// The `serde_json` error when the body is not an `EstimationRequestDto`.
     pub fn from_json(body: &str) -> Result<Self, serde_json::Error> {
         serde_json::from_str(body)
+    }
+
+    /// The body of a write ([`post_url`]).
+    #[must_use]
+    pub fn to_json(&self) -> String {
+        serde_json::to_string(self).expect("a payload always serializes")
+    }
+
+    /// This payload with `estim` and `planif` readings added where it holds none. A reading it
+    /// already holds is left as it is.
+    ///
+    /// # Errors
+    ///
+    /// [`MhoError::Occupied`] when it holds another reading at one of these percentages,
+    /// [`MhoError::InvalidPercent`] for a percentage MHO has no key for. Nothing is added then.
+    pub fn with_added(&self, estim: &[Reading], planif: &[Reading]) -> Result<Self, MhoError> {
+        let mut out = self.clone();
+        add(&mut out.estim, estim)?;
+        add(&mut out.planif, planif)?;
+        Ok(out)
     }
 
     /// Readings of the attack of `day`, taken on `day`.
@@ -96,22 +188,7 @@ pub fn attack_input(
 ) -> Result<EstimationInput, EstimationError> {
     let readings = attack.map_or_else(Vec::new, MhoEstimations::today);
     let planner = eve.map_or_else(Vec::new, MhoEstimations::planner);
-    if readings.is_empty() && planner.is_empty() {
-        return Err(EstimationError::NoReadings);
-    }
-    let parsed = ParsedText {
-        day: (!readings.is_empty()).then_some(attack_day),
-        readings,
-        planner,
-        planner_day: Some(attack_day - 1),
-        ..ParsedText::default()
-    };
-    let overrides = InputOverrides {
-        day: None,
-        future: None,
-        ..overrides.clone()
-    };
-    parsed.into_input(&overrides)
+    fetched_input(attack_day, readings, planner, overrides)
 }
 
 #[cfg(test)]
@@ -161,6 +238,7 @@ mod tests {
             day,
             estim: map(estim),
             planif: map(planif),
+            extra: serde_json::Map::new(),
         }
     }
 
@@ -239,11 +317,84 @@ mod tests {
         assert_eq!(est.attack(), (3949, 3971));
     }
 
+    /// A full `EstimationRequestDto`, souls and spa levels included.
+    const FULL: &str = r#"{"day":17,
+        "estim":{"_0":null,"_33":{"min":3666,"max":4555},"_42":null,"_100":{"min":3869,"max":4218}},
+        "planif":{"_0":{"min":3900,"max":5000},"_4":null},
+        "estimSouls":{"_33":1,"_100":1},"planifSouls":null,
+        "estimSpaLevel":2,"planifSpaLevel":null}"#;
+
+    #[test]
+    fn test_payload_survives_the_round_trip() {
+        let est = MhoEstimations::from_json(FULL).unwrap();
+        assert_eq!(est.extra.len(), 4);
+        let sent: serde_json::Value = serde_json::from_str(&est.to_json()).unwrap();
+        let read: serde_json::Value = serde_json::from_str(FULL).unwrap();
+        assert_eq!(sent, read);
+    }
+
+    #[test]
+    fn test_with_added_fills_empty_keys_only() {
+        let est = MhoEstimations::from_json(FULL).unwrap();
+        let added = est
+            .with_added(
+                // 33 % is already there with the same value; 42 % is null; 46 % is missing.
+                &[
+                    reading(33, 3666, 4555),
+                    reading(42, 3712, 4507),
+                    reading(46, 3712, 4494),
+                ],
+                &[reading(4, 3900, 4980)],
+            )
+            .unwrap();
+        assert_eq!(
+            added.today(),
+            vec![
+                reading(33, 3666, 4555),
+                reading(42, 3712, 4507),
+                reading(46, 3712, 4494),
+                reading(100, 3869, 4218),
+            ]
+        );
+        assert_eq!(
+            added.planner(),
+            vec![reading(0, 3900, 5000), reading(4, 3900, 4980)]
+        );
+        assert_eq!((added.day, &added.extra), (est.day, &est.extra));
+    }
+
+    #[test]
+    fn test_with_added_never_changes_a_reading() {
+        let est = MhoEstimations::from_json(FULL).unwrap();
+        assert_eq!(
+            est.with_added(&[reading(42, 3712, 4507), reading(33, 3666, 4554)], &[]),
+            Err(MhoError::Occupied {
+                existing: reading(33, 3666, 4555),
+                new: reading(33, 3666, 4554)
+            })
+        );
+        assert_eq!(
+            est.with_added(&[], &[reading(0, 3900, 4980)]),
+            Err(MhoError::Occupied {
+                existing: reading(0, 3900, 5000),
+                new: reading(0, 3900, 4980)
+            })
+        );
+        assert_eq!(
+            est.with_added(&[reading(40, 3700, 4500)], &[]),
+            Err(MhoError::InvalidPercent(40))
+        );
+    }
+
     #[test]
     fn test_url() {
         assert_eq!(
             estimations_url(18, 12345),
             "https://api.myhordesoptimizer.fr/AttaqueEstimation/Estimations/18?townId=12345"
+        );
+        assert_eq!(
+            post_url(12345),
+            "https://api.myhordesoptimizer.fr/AttaqueEstimation/Estimations?townId=12345"
         );
     }
 }
