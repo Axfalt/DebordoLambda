@@ -38,6 +38,8 @@ const USAGE: &str = concat!(
     "Avec l'API :\n",
     "  --sources mho|gh|all   sources lues (défaut all ; Gest'Hordes : votre ville, ",
     "le jour en cours)\n",
+    "  --gh-key CLÉ           clé pour Gest'Hordes seulement (ou GH_USER_KEY ; défaut : ",
+    "la clé utilisateur)\n",
     "  --sync off|dry|on      une fois la seed trouvée, copie les relevés manquants ",
     "d'une source à l'autre\n",
     "                         (défaut dry : simulation ; MHO reste en simulation)",
@@ -72,6 +74,8 @@ struct Args {
     seeds: RangeInclusive<u32>,
     api: bool,
     user_key: Option<String>,
+    /// Key for the Gest'Hordes calls only, when it differs from `user_key`.
+    gh_key: Option<String>,
     town_id: Option<i64>,
     sources: Sources,
     sync: Mode,
@@ -85,6 +89,7 @@ impl Default for Args {
             seeds: 0..=u32::MAX,
             api: false,
             user_key: None,
+            gh_key: None,
             town_id: None,
             sources: Sources::All,
             sync: Mode::Dry,
@@ -136,6 +141,7 @@ fn parse_args() -> Result<Args, String> {
             "--seeds" => args.seeds = parse_seed_range(&value("--seeds")?)?,
             "--api" => args.api = true,
             "--userkey" => args.user_key = Some(value("--userkey")?),
+            "--gh-key" => args.gh_key = Some(value("--gh-key")?),
             "--town_id" | "--town-id" => {
                 args.town_id = Some(parse_value("--town_id", &value("--town_id")?)?);
             }
@@ -258,11 +264,11 @@ fn fetch_town(client: &reqwest::blocking::Client, user_key: &str) -> Result<Town
     })
 }
 
-/// The calls to `MyHordes` Optimizer (town `town_id`) and Gest'Hordes (with `user_key`).
+/// The calls to `MyHordes` Optimizer (town `town_id`) and Gest'Hordes (with `gh_key`).
 struct Http {
     client: reqwest::blocking::Client,
     town_id: i64,
-    user_key: Option<String>,
+    gh_key: Option<String>,
 }
 
 const MHO: &str = "MyHordes Optimizer";
@@ -276,7 +282,7 @@ impl Http {
 
     fn gh(&self, url: String, body: impl FnOnce(&str) -> String) -> Result<String, String> {
         let key = self
-            .user_key
+            .gh_key
             .as_deref()
             .ok_or("Gest'Hordes : clé utilisateur manquante")?;
         let request = self
@@ -285,7 +291,8 @@ impl Http {
             .header(gh::SOURCE_HEADER, gh::SOURCE_VALUE)
             .header("Content-Type", "application/json")
             .body(body(key));
-        send(request, GH)
+        // The error holds GH's answer: never print the key, even if GH echoed it.
+        send(request, GH).map_err(|e| e.replace(key, "***"))
     }
 }
 
@@ -383,10 +390,15 @@ fn api_input(args: &Args) -> Result<(EstimationInput, ApiRun), String> {
             }
         }
     };
+    let gh_key = args
+        .gh_key
+        .clone()
+        .or_else(|| std::env::var("GH_USER_KEY").ok())
+        .or_else(|| user_key.clone());
     let mut http = Http {
         client,
         town_id: town.id,
-        user_key,
+        gh_key,
     };
 
     // The attack's readings are `estim` of its day and `planif` (J+1) of the day before.
@@ -413,7 +425,7 @@ fn api_input(args: &Args) -> Result<(EstimationInput, ApiRun), String> {
     }
     let gh_state = match args.sources {
         Sources::Mho => None,
-        _ if !town.owner || http.user_key.is_none() => {
+        _ if !town.owner || http.gh_key.is_none() => {
             eprintln!(
                 "Gest'Hordes non lu : il ne donne que la ville en cours du joueur de la clé \
                  (--api, sans --town_id)"

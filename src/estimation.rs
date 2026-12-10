@@ -3,12 +3,13 @@
 //! readings and of the sync.
 
 use estimation25_lib::Reading;
-use estimation25_lib::gh::{self, GhTdg};
+use estimation25_lib::gh::{self, GhError, GhTdg};
 use estimation25_lib::mho::{self, MhoEstimations};
 use estimation25_lib::parse::InputOverrides;
 use estimation25_lib::reconcile::{Diagnosis, Reconciled, Source};
 use estimation25_lib::sync::{Mode, SyncReport, Transport};
 use serde::{Deserialize, Serialize};
+use tracing::info;
 
 /// What the plan stage learnt about a run's sources, kept in DynamoDB for its last part and the
 /// "Voir le détail" button.
@@ -170,6 +171,29 @@ async fn send(request: reqwest::RequestBuilder, what: &str) -> Result<String, St
     }
 }
 
+/// Error of a Gest'Hordes call answered with `status`: GH's own message when the body is one of
+/// its envelopes, else what the body looks like (an HTML page is usually an anti-bot wall).
+fn gh_failure(status: reqwest::StatusCode, server: &str, body: &str) -> String {
+    let code = status.as_u16();
+    match gh::read_from_json(body) {
+        Err(
+            e @ GhError::Failed {
+                status: Some(_), ..
+            },
+        ) => e.to_string(),
+        Err(e @ (GhError::Refused(_) | GhError::Failed { .. })) => format!("{e} (HTTP {code})"),
+        _ if body.trim_start().starts_with('<') => {
+            let by = if server.to_lowercase().contains("cloudflare") {
+                " de Cloudflare"
+            } else {
+                ""
+            };
+            format!("{GH} a répondu {status} : page HTML{by}, protection anti-robot ?")
+        }
+        _ => format!("{GH} a répondu {status}"),
+    }
+}
+
 /// The calls to MyHordes Optimizer (town `town_id`) and Gest'Hordes (with `user_key`, the
 /// caller's own town).
 pub struct HttpTransport<'a> {
@@ -197,13 +221,33 @@ impl HttpTransport<'_> {
             .user_key
             .as_deref()
             .ok_or("clé MyHordes introuvable : enregistrez-la avec `/register-key`")?;
-        let request = self
+        let response = self
             .http
             .post(url)
             .header(gh::SOURCE_HEADER, gh::SOURCE_VALUE)
             .header("Content-Type", "application/json")
-            .body(body(key));
-        send(request, GH).await
+            .body(body(key))
+            .send()
+            .await
+            .map_err(|e| format!("{GH} injoignable : {}", e.without_url()))?;
+        let status = response.status();
+        let server = response
+            .headers()
+            .get("server")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .to_string();
+        let text = response
+            .text()
+            .await
+            .map_err(|e| format!("réponse de {GH} illisible : {}", e.without_url()))?;
+        if status.is_success() {
+            return Ok(text);
+        }
+        // The key never goes to the logs, even if GH echoed it.
+        let excerpt: String = text.replace(key, "***").chars().take(300).collect();
+        info!("Gest'Hordes answered {status} (server {server:?}): {excerpt}");
+        Err(gh_failure(status, &server, &text))
     }
 
     /// What the watchtower showed on `day` according to MyHordes Optimizer (`None` before day 1).
@@ -417,6 +461,33 @@ mod tests {
             embeds
                 .iter()
                 .all(|e| e["description"].as_str().unwrap().ends_with("```"))
+        );
+    }
+
+    #[test]
+    fn test_gh_failure_tells_why() {
+        let forbidden = reqwest::StatusCode::FORBIDDEN;
+        let failed = r#"{"success":false,"status":403,"message":"Clé invalide"}"#;
+        assert_eq!(
+            gh_failure(forbidden, "nginx", failed),
+            "Gest'Hordes a répondu 403 : Clé invalide"
+        );
+        let refused = r#"{"retour":0,"lib":"Utilisateur inconnu"}"#;
+        assert_eq!(
+            gh_failure(forbidden, "nginx", refused),
+            "Gest'Hordes a refusé la requête : Utilisateur inconnu (HTTP 403)"
+        );
+        assert_eq!(
+            gh_failure(
+                forbidden,
+                "cloudflare",
+                "<!DOCTYPE html><title>Just a moment"
+            ),
+            "Gest'Hordes a répondu 403 Forbidden : page HTML de Cloudflare, protection anti-robot ?"
+        );
+        assert_eq!(
+            gh_failure(forbidden, "", ""),
+            "Gest'Hordes a répondu 403 Forbidden"
         );
     }
 
