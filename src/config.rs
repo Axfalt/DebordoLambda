@@ -135,14 +135,25 @@ pub const ESTIMATION_CONFIG_BUTTON: &str = "vconf_est:";
 /// follows.
 pub const ESTIMATION_CANCEL_BUTTON: &str = "cancel_est:";
 
+/// `custom_id` prefix of the "Voir le détail" button of an `/estimation25` result (the
+/// MyHordes Optimizer / Gest'Hordes comparison); the run id follows.
+pub const ESTIMATION_DETAIL_BUTTON: &str = "detail_est:";
+
 /// Where `/estimation25` reads the watchtower readings from.
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
 pub enum EstimationSource {
-    /// MyHordes Optimizer readings of `town_id` for the attack of `day` (`day + 1` with `demain`).
-    Mho {
+    /// Readings of `town_id` for the attack of `day` (`day + 1` with `demain`) from MyHordes
+    /// Optimizer and, with `gesthordes`, from Gest'Hordes.
+    // Called `Mho` before Gest'Hordes: jobs queued during a deploy still decode.
+    #[serde(alias = "Mho")]
+    Api {
         town_id: i64,
         day: i64,
         pandemonium: bool,
+        /// Also read Gest'Hordes: `town_id` is the caller's own town, read with the key they
+        /// registered (the worker reads it from DynamoDB: it is never in a job).
+        #[serde(default)]
+        gesthordes: bool,
     },
     /// Readings pasted in the modal, in the CLI text format.
     Text(String),
@@ -163,6 +174,9 @@ pub enum EstimationStage {
         /// When the plan started this part (ms since the epoch), to log how long it took to run.
         #[serde(default)]
         sent_at_ms: Option<u64>,
+        /// What the last part does once the run is complete.
+        #[serde(default)]
+        purpose: SearchPurpose,
     },
     /// Delayed check: reports the run as failed if it has not posted its result by then (a part
     /// lost to throttling or crashing would otherwise leave the waiting message forever).
@@ -175,6 +189,22 @@ pub enum EstimationStage {
     Bench {
         input: estimation25_lib::EstimationInput,
         parts: u32,
+    },
+}
+
+/// What a search run is for: its last part acts on it.
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Default)]
+pub enum SearchPurpose {
+    /// The run's readings: post the result.
+    #[default]
+    Result,
+    /// One source's readings alone, once the reconciled readings of `main_run` matched no seed:
+    /// a step of its diagnosis (`estimation25_lib::reconcile::Diagnosis`). MHO is searched
+    /// before Gest'Hordes; `mho` is its outcome when `source` is Gest'Hordes.
+    Diagnose {
+        main_run: String,
+        source: estimation25_lib::reconcile::Source,
+        mho: Option<bool>,
     },
 }
 
@@ -1175,10 +1205,11 @@ mod tests {
                     ..Default::default()
                 },
                 stage: EstimationStage::Plan {
-                    source: EstimationSource::Mho {
+                    source: EstimationSource::Api {
                         town_id: 42,
                         day: 17,
                         pandemonium: true,
+                        gesthordes: true,
                     },
                 },
                 user_id: Some("123".into()),
@@ -1202,6 +1233,11 @@ mod tests {
                         ..Default::default()
                     },
                     sent_at_ms: Some(1_700_000_000_000),
+                    purpose: SearchPurpose::Diagnose {
+                        main_run: "abc".into(),
+                        source: estimation25_lib::reconcile::Source::Gh,
+                        mho: Some(true),
+                    },
                 },
                 user_id: Some("123".into()),
             }),
@@ -1235,6 +1271,43 @@ mod tests {
             assert_eq!(back.job_type, JobType::Estimation);
             assert_eq!(back.estimation, job.estimation);
         }
+    }
+
+    /// Jobs queued by the previous version during a deploy.
+    #[test]
+    fn test_older_estimation_jobs_still_decode() {
+        let plan = r#"{"Plan":{"source":{"Mho":{"town_id":42,"day":17,"pandemonium":false}}}}"#;
+        let stage: EstimationStage = serde_json::from_str(plan).unwrap();
+        assert_eq!(
+            stage,
+            EstimationStage::Plan {
+                source: EstimationSource::Api {
+                    town_id: 42,
+                    day: 17,
+                    pandemonium: false,
+                    gesthordes: false,
+                }
+            }
+        );
+        // A part job of the previous version: no `purpose`.
+        let mut part = serde_json::to_value(EstimationStage::Part {
+            run_id: "abc".into(),
+            index: 0,
+            parts: 2,
+            input: Default::default(),
+            sent_at_ms: None,
+            purpose: SearchPurpose::Diagnose {
+                main_run: "x".into(),
+                source: estimation25_lib::reconcile::Source::Mho,
+                mho: None,
+            },
+        })
+        .unwrap();
+        part["Part"].as_object_mut().unwrap().remove("purpose");
+        let EstimationStage::Part { purpose, .. } = serde_json::from_value(part).unwrap() else {
+            panic!("not a part");
+        };
+        assert_eq!(purpose, SearchPurpose::Result);
     }
 
     #[test]

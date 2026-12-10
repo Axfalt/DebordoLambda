@@ -150,6 +150,38 @@ impl ParsedText {
     }
 }
 
+/// Input for the attack of `attack_day` from readings fetched by day rather than pasted: its own
+/// (taken on `attack_day`) and its J+1 readings (taken the day before); either may be empty.
+/// Without readings of its own, it is a J+1 estimate made on `attack_day - 1`. The day and J+1
+/// flag of `overrides` are ignored.
+///
+/// # Errors
+///
+/// [`EstimationError::NoReadings`] when there is no reading at all.
+pub fn fetched_input(
+    attack_day: i64,
+    readings: Vec<Reading>,
+    planner: Vec<Reading>,
+    overrides: &InputOverrides,
+) -> Result<EstimationInput, EstimationError> {
+    if readings.is_empty() && planner.is_empty() {
+        return Err(EstimationError::NoReadings);
+    }
+    let parsed = ParsedText {
+        day: (!readings.is_empty()).then_some(attack_day),
+        readings,
+        planner,
+        planner_day: Some(attack_day - 1),
+        ..ParsedText::default()
+    };
+    let overrides = InputOverrides {
+        day: None,
+        future: None,
+        ..overrides.clone()
+    };
+    parsed.into_input(&overrides)
+}
+
 /// Digit runs of a line, with the byte offset where each one ends.
 fn numbers(line: &str) -> Vec<(usize, i64)> {
     let mut out = Vec::new();

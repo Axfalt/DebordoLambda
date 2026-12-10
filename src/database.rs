@@ -190,6 +190,88 @@ pub async fn get_user_key(
     Ok(Some(plaintext))
 }
 
+fn user_table() -> String {
+    std::env::var("USER_TABLE_NAME").unwrap_or_else(|_| "UserExternalIds".to_string())
+}
+
+/// Sync mode of `/estimation25` the user chose with `/estimation25-sync` (the raw value, `None`
+/// when they never chose). Registering a key again resets it: the key's item is replaced.
+pub async fn get_sync_mode(
+    user_id: &str,
+    db_client: &aws_sdk_dynamodb::Client,
+) -> Result<Option<String>, lambda_runtime::Error> {
+    let item = db_client
+        .get_item()
+        .table_name(user_table())
+        .key("discord_user_id", AttributeValue::S(user_id.to_string()))
+        .projection_expression("sync_mode")
+        .send()
+        .await
+        .map_err(|e| {
+            error!(
+                "DynamoDB get_item (sync mode) failed: {}",
+                DisplayErrorContext(&e)
+            );
+            lambda_runtime::Error::from(format!("Database read failed: {}", e))
+        })?
+        .item;
+    Ok(item
+        .as_ref()
+        .and_then(|i| i.get("sync_mode"))
+        .and_then(|v| v.as_s().ok())
+        .cloned())
+}
+
+/// Stores the sync mode next to the user's key. Returns `false` when they registered no key.
+/// The item is read and put back whole, conditioned on the key being unchanged, so a key
+/// registered meanwhile is never lost.
+pub async fn set_sync_mode(
+    user_id: &str,
+    mode: &str,
+    db_client: &aws_sdk_dynamodb::Client,
+) -> Result<bool, lambda_runtime::Error> {
+    let table = user_table();
+    let item = db_client
+        .get_item()
+        .table_name(&table)
+        .key("discord_user_id", AttributeValue::S(user_id.to_string()))
+        .consistent_read(true)
+        .send()
+        .await
+        .map_err(|e| {
+            error!(
+                "DynamoDB get_item (sync mode) failed: {}",
+                DisplayErrorContext(&e)
+            );
+            lambda_runtime::Error::from(format!("Database read failed: {}", e))
+        })?
+        .item;
+    let Some(mut item) = item else {
+        return Ok(false);
+    };
+    let Some(key) = item.get("encrypted_key").cloned() else {
+        return Ok(false);
+    };
+    item.insert("sync_mode".to_string(), AttributeValue::S(mode.to_string()));
+    db_client
+        .put_item()
+        .table_name(&table)
+        .set_item(Some(item))
+        .condition_expression("encrypted_key = :key")
+        .expression_attribute_values(":key", key)
+        .send()
+        .await
+        .map_err(|e| {
+            error!(
+                "DynamoDB put_item (sync mode) failed: {}",
+                DisplayErrorContext(&e)
+            );
+            lambda_runtime::Error::from(format!("Database write failed: {}", e))
+        })?;
+    info!("Sync mode of user {} set to {}", user_id, mode);
+    Ok(true)
+}
+
 // `/estimation25` runs: the 2^32 seeds are split across parallel worker invocations, which merge
 // their summaries in one DynamoDB item (table `ESTIMATION_TABLE_NAME`, key `run_id`, TTL
 // `expires_at`). Every write is idempotent so SQS redeliveries cannot corrupt a run.
@@ -292,6 +374,78 @@ pub async fn get_estimation_config(
         .and_then(|i| i.get("config"))
         .and_then(|v| v.as_s().ok())
         .cloned())
+}
+
+/// Key of the item holding a run's reconciliation report. It is kept apart from the run item,
+/// which every part updates several times: DynamoDB bills a write by the item's size.
+fn report_key(run_id: &str) -> AttributeValue {
+    AttributeValue::S(format!("{run_id}#report"))
+}
+
+/// Stores the reconciliation report (JSON) of a run, kept as long as the run.
+pub async fn put_estimation_report(
+    run_id: &str,
+    report: &str,
+    db_client: &aws_sdk_dynamodb::Client,
+) -> Result<(), lambda_runtime::Error> {
+    let now = now_secs();
+    db_client
+        .put_item()
+        .table_name(estimation_table())
+        .item("run_id", report_key(run_id))
+        .item("report", AttributeValue::S(report.to_string()))
+        .item("started_at", AttributeValue::N(now.to_string()))
+        .item(
+            "expires_at",
+            AttributeValue::N((now + ESTIMATION_RUN_TTL_SECS).to_string()),
+        )
+        .send()
+        .await
+        .map_err(|e| {
+            error!(
+                "DynamoDB put_item (estimation report) failed: {}",
+                DisplayErrorContext(&e)
+            );
+            lambda_runtime::Error::from(format!("Database write failed: {}", e))
+        })?;
+    Ok(())
+}
+
+/// A run's reconciliation report (JSON) and when it was stored.
+#[derive(Debug)]
+pub struct StoredReport {
+    pub json: String,
+    pub started_at: u64,
+}
+
+/// The report of a run, `None` when it has none (pasted readings) or has expired.
+pub async fn get_estimation_report(
+    run_id: &str,
+    db_client: &aws_sdk_dynamodb::Client,
+) -> Result<Option<StoredReport>, lambda_runtime::Error> {
+    let item = db_client
+        .get_item()
+        .table_name(estimation_table())
+        .key("run_id", report_key(run_id))
+        .send()
+        .await
+        .map_err(|e| {
+            error!(
+                "DynamoDB get_item (estimation report) failed: {}",
+                DisplayErrorContext(&e)
+            );
+            lambda_runtime::Error::from(format!("Database read failed: {}", e))
+        })?
+        .item;
+    Ok(item.and_then(|i| {
+        let json = i.get("report")?.as_s().ok()?.clone();
+        let started_at = i
+            .get("started_at")
+            .and_then(|v| v.as_n().ok())
+            .and_then(|n| n.parse().ok())
+            .unwrap_or_else(now_secs);
+        Some(StoredReport { json, started_at })
+    }))
 }
 
 /// Attribute holding the number of seeds part `index` has searched.

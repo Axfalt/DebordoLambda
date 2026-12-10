@@ -128,6 +128,43 @@ pub async fn send_followup_with_button(
     patch_followup(client, application_id, token, &body).await
 }
 
+/// The button row of an `/estimation25` result: "⚙️ Voir la configuration" (`config_id`) and,
+/// when the sources were compared, "🔍 Voir le détail" (`detail_id`).
+fn result_button_components(config_id: &str, detail_id: Option<&str>) -> serde_json::Value {
+    let mut row = config_button_components(config_id);
+    if let Some(detail_id) = detail_id
+        && let Some(buttons) = row[0]["components"].as_array_mut()
+    {
+        buttons.push(serde_json::json!({
+            "type": 2, // BUTTON
+            "style": 2, // SECONDARY (grey)
+            "label": "Voir le détail",
+            "custom_id": detail_id,
+            "emoji": {
+                "name": "🔍"
+            }
+        }));
+    }
+    row
+}
+
+/// Edits the original response with `content` and the buttons of an `/estimation25` result
+/// (see `result_button_components`).
+pub async fn send_followup_with_result_buttons(
+    client: &reqwest::Client,
+    application_id: &str,
+    token: &str,
+    content: &str,
+    config_id: &str,
+    detail_id: Option<&str>,
+) -> Result<(), reqwest::Error> {
+    let body = serde_json::json!({
+        "content": content,
+        "components": result_button_components(config_id, detail_id)
+    });
+    patch_followup(client, application_id, token, &body).await
+}
+
 /// Edits the original response with `content` and an "Annuler" button whose interaction
 /// carries `custom_id`. Later content-only edits keep the button.
 pub async fn send_followup_with_cancel(
@@ -196,7 +233,21 @@ pub fn cancelled_message_body(content: &str) -> serde_json::Value {
 
 #[cfg(test)]
 mod tests {
-    use super::{build_followup_body, cancel_button_components};
+    use super::{build_followup_body, cancel_button_components, result_button_components};
+
+    #[test]
+    fn result_buttons_add_the_detail() {
+        let row = result_button_components("vconf_est:abc", Some("detail_est:abc"));
+        let ids: Vec<_> = row[0]["components"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|b| b["custom_id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, ["vconf_est:abc", "detail_est:abc"]);
+        let alone = result_button_components("vconf_est:abc", None);
+        assert_eq!(alone[0]["components"].as_array().unwrap().len(), 1);
+    }
 
     #[test]
     fn cancel_button_carries_the_run() {
