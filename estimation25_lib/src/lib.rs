@@ -3,6 +3,7 @@
 
 pub mod engine;
 pub mod format;
+pub mod gh;
 pub mod inference;
 mod isa;
 pub mod mho;
