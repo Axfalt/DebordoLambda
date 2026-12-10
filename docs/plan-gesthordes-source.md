@@ -254,13 +254,20 @@ pub fn reconcile(day: i64, mode: AttackMode, mho_today: Option<&MhoEstimations>,
 
 Writing to other people's data needs a stronger check than local rules.
 
-- [ ] **Gate**: run the sync only if the search on the reconciled input finds **at least one
+- [x] **Gate**: run the sync only if the search on the reconciled input finds **at least one
       seed**. A set of readings that some seed reproduces is consistent.
-- [ ] **Diagnosis**: if the reconciled input finds **zero seeds**, re-run the search with MHO only
+      → `Diagnosis::allows_sync()` (only `Consistent`).
+- [x] **Diagnosis**: if the reconciled input finds **zero seeds**, re-run the search with MHO only
       and with GH only. A source that alone finds seeds while the merged set doesn't means the
       other source holds a wrong reading. Report it as an error and skip the sync. This costs up to
       2 extra fan-outs, only in that case.
-- [ ] **Optional, exact verdict**: when exactly one seed remains, keep its window (seed, initial
+      → `Reconciled::source_input(source)` (that source's valid readings, nesting not checked) and
+      `Diagnosis::new(reconciled, mho, gh)`: `Consistent`, `Wrong(source)`, `Disagree` (each alone
+      finds seeds, not together) or `Inconsistent`. A source input equal to the reconciled one is
+      not searched again. `Reconciled::diagnose(overrides, search)` does it all for a caller that
+      can search synchronously (the CLI); the bot plans the fan-outs from `source_input`.
+- [ ] **Optional, exact verdict** (not done: the search would have to record the seed, not only
+      count it per window): when exactly one seed remains, keep its window (seed, initial
       offsets, targets) in the `Summary`. Today `Summary` only keeps the count, since #16. Replay
       `php_path` + `displayed_range` at every percentage. Any reading on either side that differs
       from the replay is **certainly wrong**: report it with the expected value.

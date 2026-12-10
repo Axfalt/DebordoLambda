@@ -337,6 +337,133 @@ impl Reconciled {
             overrides,
         )
     }
+
+    fn valid(&self, sheet: Sheet, source: Source) -> Vec<Reading> {
+        self.lines
+            .iter()
+            .filter(|l| l.sheet == sheet)
+            .filter_map(|l| l.valid(source))
+            .collect()
+    }
+
+    /// Search input of the attack from `source`'s valid readings alone, kept even when they break
+    /// nesting, for the [`Diagnosis`].
+    ///
+    /// # Errors
+    ///
+    /// [`EstimationError::NoReadings`] when `source` holds no valid reading of this attack.
+    pub fn source_input(
+        &self,
+        source: Source,
+        overrides: &InputOverrides,
+    ) -> Result<EstimationInput, EstimationError> {
+        fetched_input(
+            self.attack_day,
+            self.valid(Sheet::watchtower(self.attack_day), source),
+            self.valid(Sheet::planner(self.attack_day - 1), source),
+            overrides,
+        )
+    }
+
+    /// [`Diagnosis`] of the readings, `search` telling whether an input finds a seed. Only when the
+    /// reconciled input finds none does it search each source's input, and only if that input
+    /// differs from the reconciled one: at most 2 extra searches.
+    pub fn diagnose(
+        &self,
+        overrides: &InputOverrides,
+        mut search: impl FnMut(&EstimationInput) -> bool,
+    ) -> Diagnosis {
+        let input = self.input(overrides).ok();
+        let found = input.as_ref().is_some_and(&mut search);
+        if found {
+            return Diagnosis::Consistent;
+        }
+        let mut alone = |source| {
+            let own = self.source_input(source, overrides).ok()?;
+            Some(input.as_ref() != Some(&own) && search(&own))
+        };
+        let mho = alone(Source::Mho);
+        let gh = alone(Source::Gh);
+        Diagnosis::new(false, mho, gh)
+    }
+}
+
+impl Line {
+    /// `source`'s reading at this percentage when it passed the checks on its own (it may still
+    /// break nesting).
+    #[must_use]
+    pub fn valid(&self, source: Source) -> Option<Reading> {
+        let reading = match source {
+            Source::Mho => self.mho,
+            Source::Gh => self.gh,
+        };
+        match self.status {
+            Status::Agree | Status::Conflict { .. } => reading,
+            Status::Only(only) if only == source => reading,
+            Status::Only(_) | Status::Rejected => None,
+        }
+    }
+}
+
+/// What the seed searches say about the readings. Readings that some seed replays are
+/// consistent: only then may the sync spread them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Diagnosis {
+    /// The reconciled readings find seeds.
+    Consistent,
+    /// The other source's readings alone find seeds, but not with this source's: it holds a wrong
+    /// reading.
+    Wrong(Source),
+    /// Each source's readings alone find seeds, but not together: one of them holds a wrong
+    /// reading.
+    Disagree,
+    /// No seed replays the readings, even source by source: wrong readings on both sides, or wrong
+    /// settings (day, red souls).
+    Inconsistent,
+}
+
+impl Diagnosis {
+    /// `reconciled`: whether [`Reconciled::input`] finds a seed. `mho` / `gh`: whether
+    /// [`Reconciled::source_input`] does, `None` when that source holds no reading of the attack.
+    /// A source input equal to the reconciled one needs no search: its outcome is `reconciled`.
+    #[must_use]
+    pub fn new(reconciled: bool, mho: Option<bool>, gh: Option<bool>) -> Self {
+        match (reconciled, mho, gh) {
+            (true, _, _) => Diagnosis::Consistent,
+            (false, Some(true), Some(true)) => Diagnosis::Disagree,
+            (false, Some(true), _) => Diagnosis::Wrong(Source::Gh),
+            (false, _, Some(true)) => Diagnosis::Wrong(Source::Mho),
+            (false, _, _) => Diagnosis::Inconsistent,
+        }
+    }
+
+    /// The sync only writes readings that some seed replays.
+    #[must_use]
+    pub fn allows_sync(self) -> bool {
+        self == Diagnosis::Consistent
+    }
+}
+
+impl fmt::Display for Diagnosis {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Diagnosis::Consistent => f.write_str("relevés cohérents"),
+            Diagnosis::Wrong(source) => write!(
+                f,
+                "{source} contient un relevé faux : les relevés {} seuls donnent des seeds, pas \
+                 avec les siens. Synchro annulée.",
+                source.other()
+            ),
+            Diagnosis::Disagree => f.write_str(
+                "MHO et Gest'Hordes donnent chacun des seeds, mais aucune avec leurs relevés \
+                 réunis : l'un des deux contient un relevé faux. Synchro annulée.",
+            ),
+            Diagnosis::Inconsistent => f.write_str(
+                "aucune seed ne reproduit ces relevés, même source par source : vérifiez le jour \
+                 et les âmes rouges. Synchro annulée.",
+            ),
+        }
+    }
 }
 
 /// Entries of one sheet in one source: percentage and reading (`None` when incomplete).
@@ -803,9 +930,16 @@ mod tests {
         }
     }
 
-    /// The J17 day split between MHO and GH still pins seed `0x9e76c676`.
-    #[test]
-    fn test_split_real_day_17_pins_the_same_seed() {
+    fn j17_overrides() -> InputOverrides {
+        InputOverrides {
+            red_souls: Some(1),
+            ..no_overrides()
+        }
+    }
+
+    /// The real J17 day split between MHO (even watchtower readings, odd planner ones) and GH
+    /// (the rest), after `edit` changes either side's watchtower readings.
+    fn split_j17(edit: impl FnOnce(&mut Vec<Reading>, &mut Vec<Reading>)) -> Reconciled {
         let parsed = parse_text(J17);
         let half = |readings: &[Reading], parity: usize| -> Vec<Reading> {
             readings
@@ -815,23 +949,38 @@ mod tests {
                 .map(|(_, &r)| r)
                 .collect()
         };
-        let attack = mho(17, &half(&parsed.readings, 0), &[]);
+        let (mut mho_today, mut gh_today) = (half(&parsed.readings, 0), half(&parsed.readings, 1));
+        edit(&mut mho_today, &mut gh_today);
+        let attack = mho(17, &mho_today, &[]);
         let eve = mho(16, &[], &half(&parsed.planner, 1));
-        let gh_state = gh(
+        let gh_state = gh(17, &gh_today, &[], &half(&parsed.planner, 0));
+        reconcile(
             17,
-            &half(&parsed.readings, 1),
-            &[],
-            &half(&parsed.planner, 0),
-        );
-        let overrides = InputOverrides {
-            red_souls: Some(1),
-            ..no_overrides()
-        };
-        let rec = reconcile(17, Some(&attack), Some(&eve), Some(&gh_state), &overrides);
-        let input = rec.input(&overrides).unwrap();
+            Some(&attack),
+            Some(&eve),
+            Some(&gh_state),
+            &j17_overrides(),
+        )
+    }
 
+    /// Whether `input` finds the J17 day's seed, `0x9e76c676` (the only one searched).
+    fn finds_j17_seed(input: &EstimationInput) -> bool {
+        let progress = std::sync::atomic::AtomicU64::new(0);
+        let conf = EstimConf::default();
+        crate::estimate(input, &conf, 0x9e76_c676..=0x9e76_c676, &progress).is_ok()
+    }
+
+    /// Adds `delta` to the max of the reading at `pct`.
+    fn shift_max(readings: &mut [Reading], pct: u32, delta: i64) {
+        readings.iter_mut().find(|r| r.pct == pct).unwrap().max += delta;
+    }
+
+    /// The J17 day split between MHO and GH still pins seed `0x9e76c676`.
+    #[test]
+    fn test_split_real_day_17_pins_the_same_seed() {
+        let rec = split_j17(|_, _| {});
         let est = crate::estimate(
-            &input,
+            &rec.input(&j17_overrides()).unwrap(),
             &EstimConf::default(),
             0x9e76_c676..=0x9e76_c676,
             &std::sync::atomic::AtomicU64::new(0),
@@ -839,6 +988,100 @@ mod tests {
         .unwrap();
         assert_eq!(est.seed_count(), 1);
         assert_eq!(est.attack(), (3949, 3971));
+    }
+
+    #[test]
+    fn test_consistent_readings_need_one_search() {
+        let rec = split_j17(|_, _| {});
+        let mut searches = 0;
+        let diagnosis = rec.diagnose(&j17_overrides(), |input| {
+            searches += 1;
+            finds_j17_seed(input)
+        });
+        assert_eq!((diagnosis, searches), (Diagnosis::Consistent, 1));
+        assert!(diagnosis.allows_sync());
+    }
+
+    /// A wrong GH reading that passes every check of its own (50 %: 4473 instead of 4472, still
+    /// nested between MHO's 46 % and 54 %) breaks the search, and only GH's readings do.
+    #[test]
+    fn test_diagnosis_finds_the_source_with_a_wrong_reading() {
+        let rec = split_j17(|_, gh_today| shift_max(gh_today, 50, 1));
+        assert_eq!(rec.issues, Vec::new());
+        assert!(!rec.sync.is_empty());
+
+        let o = j17_overrides();
+        let mut searches = 0;
+        let diagnosis = rec.diagnose(&o, |input| {
+            searches += 1;
+            finds_j17_seed(input)
+        });
+        assert_eq!((diagnosis, searches), (Diagnosis::Wrong(Source::Gh), 3));
+        assert!(!diagnosis.allows_sync());
+        assert_eq!(
+            diagnosis.to_string(),
+            "Gest'Hordes contient un relevé faux : les relevés MHO seuls donnent des seeds, pas \
+             avec les siens. Synchro annulée."
+        );
+    }
+
+    #[test]
+    fn test_diagnosis_with_wrong_readings_on_both_sides() {
+        // MHO's 46 % (4493 instead of 4494) still nests between GH's 42 % and 50 %.
+        let rec = split_j17(|mho_today, gh_today| {
+            shift_max(mho_today, 46, -1);
+            shift_max(gh_today, 50, 1);
+        });
+        assert_eq!(rec.issues, Vec::new());
+        let diagnosis = rec.diagnose(&j17_overrides(), finds_j17_seed);
+        assert_eq!(diagnosis, Diagnosis::Inconsistent);
+    }
+
+    #[test]
+    fn test_source_input_keeps_only_that_sources_valid_readings() {
+        let good = j17_today(&[42, 46, 50, 54]);
+        // 46 %: an unsettled conflict; 50 %: invalid on MHO; 54 %: GH breaks nesting with 42 %.
+        let attack = mho(17, &[good[0], good[1], r(50, 4472, 3740)], &[]);
+        let gh_state = gh(
+            17,
+            &[r(46, 3712, 4490), good[2], r(54, 3700, 4449)],
+            &[],
+            &[],
+        );
+        let o = no_overrides();
+        let rec = reconcile(17, Some(&attack), None, Some(&gh_state), &o);
+        assert_eq!(
+            rec.source_input(Source::Mho, &o).unwrap().readings,
+            good[..2]
+        );
+        assert_eq!(
+            rec.source_input(Source::Gh, &o).unwrap().readings,
+            vec![r(46, 3712, 4490), good[2], r(54, 3700, 4449)]
+        );
+        let none = reconcile(17, Some(&attack), None, None, &o);
+        assert_eq!(
+            none.source_input(Source::Gh, &o),
+            Err(EstimationError::NoReadings)
+        );
+    }
+
+    #[test]
+    fn test_diagnosis_outcomes() {
+        use Diagnosis::{Consistent, Disagree, Inconsistent, Wrong};
+        let cases = [
+            ((true, None, None), Consistent),
+            ((true, Some(false), Some(false)), Consistent),
+            ((false, Some(true), Some(true)), Disagree),
+            ((false, Some(true), Some(false)), Wrong(Source::Gh)),
+            ((false, Some(true), None), Wrong(Source::Gh)),
+            ((false, Some(false), Some(true)), Wrong(Source::Mho)),
+            ((false, Some(false), Some(false)), Inconsistent),
+            ((false, None, Some(false)), Inconsistent),
+            ((false, None, None), Inconsistent),
+        ];
+        for ((reconciled, mho, gh), expected) in cases {
+            assert_eq!(Diagnosis::new(reconciled, mho, gh), expected);
+        }
     }
 
     #[test]
