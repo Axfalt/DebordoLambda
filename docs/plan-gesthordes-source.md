@@ -283,13 +283,27 @@ Writing to other people's data needs a stronger check than local rules.
 ## Phase 6: Sync (writing to both sides)
 
 ### General rules
-- [ ] Modes: `off` | `dry` (default) | `on`.
+- [x] Modes: `off` | `dry` (default) | `on`.
   - **CLI**: `--sync off|dry|on`.
   - **Bot**: a per-user setting, chosen at `/register-key` (consent) and changeable later.
-- [ ] Sync only after the Phase 5 gate passes, using the `SyncPlan` from Phase 4.
-- [ ] **Idempotent**: re-reading both sources after a sync must produce an empty `SyncPlan`.
+- [x] Sync only after the Phase 5 gate passes, using the `SyncPlan` from Phase 4.
+- [x] **Idempotent**: re-reading both sources after a sync must produce an empty `SyncPlan`.
 - [ ] Throttle calls to the agreed rates, with retries plus backoff on 5xx/timeouts. **Never
       retry a write whose outcome is unknown without reading again first.**
+
+**Done** (`estimation25_lib/src/sync.rs`), with these choices:
+- No HTTP in the library: the caller gives a `Transport` (4 calls: `get_mho`, `post_mho`,
+  `read_gh`, `write_gh`, async so the bot can use its async reqwest; the CLI's blocking calls run
+  through `run_blocking`). `sync(rec, diagnosis, mode, transport) -> SyncReport`, whose `Display`
+  is the French report.
+- **No retry at all**: a failed call stops the writes to that target and is reported. A sync
+  writes at most ~15 entries, so no throttle either; to add once the rates are agreed.
+- Each target is read again right before writing: an entry added in the meantime at that
+  percentage is never written over (`refused`), the same value is skipped.
+- `MHO_WRITES_ALLOWED = false`: MHO stays simulated even in `on` mode until its maintainer
+  approves (Phase 1); the report says `écriture pas encore autorisée`.
+- `diagnose` now takes the runs of the search already done on the reconciled readings, so it
+  never searches them twice (0 extra search when solved, at most 2 otherwise).
 
 ### To MHO (`to_mho`)
 1. `GET` the payload of the day again (`Estimations/D` or `D-1`, depending on the kind).
@@ -298,6 +312,9 @@ Writing to other people's data needs a stronger check than local rules.
 4. `GET` again and check that each added percentage is there and nothing else changed. Otherwise,
    report a sync error.
 
+Done. The `GET` after the write also runs when the `POST` failed: its outcome is unknown, the
+report then lists what did land.
+
 ### To GH (`to_gh`)
 1. Pair the readings: one `Watchtower` + one `Planner` per `enregistrer` call (either can be `null`).
 2. After each call, check `supprimeesTdg` / `supprimeesPlanif`.
@@ -305,18 +322,29 @@ Writing to other people's data needs a stronger check than local rules.
    - If not, **stop the sync** and report the deleted entries.
 3. The last response holds GH's new state. Check that the added percentages are there.
 
+Done, checking each response (not only the last). On top of that, **before** writing, a reading
+that doesn't nest with an entry GH already holds in that sheet is not sent (`contradicting`):
+GH would delete that entry. The deletion check after the write stays for GH's other reasons.
+
 ### Report
 - In dry-run mode: `Synchro (simulation) : 3 relevés à ajouter sur MHO (42 %, 46 %, 50 %), 2 sur Gest'Hordes (…)`.
 - In on mode: what was written, what was refused, and why.
+
+Done, one line per target, percentages grouped by sheet:
+`🔄 MHO (simulation) : 2 relevés à ajouter (tour de guet J17 : 42 %, 50 %)`,
+`🔄 Gest'Hordes : 3 relevés ajoutés (…)`, then `-# … ignoré : Gest'Hordes a entre-temps un autre
+relevé à ce pourcentage (…)`, `-# … non écrit, pour éviter que Gest'Hordes ne supprime des relevés
+incohérents (…)`, `⚠️ Gest'Hordes : synchro arrêtée, <raison>`. Unsolved: the diagnosis, e.g.
+`🔄 3 runs compatibles, seed pas encore trouvée : pas de synchro.`
 
 ---
 
 ## Phase 7: CLI (`estimation25_lib/src/bin/estimation25.rs`)
 
-- [ ] `--api` now reads MHO **and** GH. GH needs `--userkey` / `MH_USER_KEY`; without a key, the
+- [x] `--api` now reads MHO **and** GH. GH needs `--userkey` / `MH_USER_KEY`; without a key, the
       CLI reads MHO only and says so.
-- [ ] New option `--sources mho|gh|all` (default `all`).
-- [ ] Print the reconciliation table before the search:
+- [x] New option `--sources mho|gh|all` (default `all`).
+- [x] Print the reconciliation table before the search:
 
   ```
   Kind         %    MHO            GH             Status
@@ -324,9 +352,19 @@ Writing to other people's data needs a stronger check than local rules.
   Tour de guet 38   —              2081 - 2712    GH only → to MHO
   Tour de guet 42   2101 - 2690    2101 - 2650    ✗ conflict (GH breaks nesting)
   ```
-- [ ] New option `--sync off|dry|on`. Add a `--sync-only` mode that compares and syncs without the
+- [x] New option `--sync off|dry|on`. Add a `--sync-only` mode that compares and syncs without the
       full search, with the gate falling back to the Phase 4 rules.
-- [ ] Update the usage text and README.
+- [x] Update the usage text and README.
+
+**Done**, except `--sync-only`: the sync needs the seed solved, so it needs the search. Notes:
+- The table is `Reconciled::table()` (columns `Relevés  %  MHO  GH  Statut`), printed on stderr
+  with the issues before the search. The bot can reuse it for a "Voir le détail" button.
+- GH is read only for the key owner's own town (no `--town_id`, or the owner's): GH gives no other
+  town. A GH read failure is not fatal, the CLI goes on with MHO alone.
+- After the search: no seed → the diagnosis (up to 2 searches of one source alone), then the
+  sync report. A partial search (`--seeds`) skips both.
+- The usage text is updated; the README doesn't cover the CLI, `.github/copilot-instructions.md`
+  does.
 
 ---
 
