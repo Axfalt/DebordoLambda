@@ -8,6 +8,7 @@ pub mod inference;
 mod isa;
 pub mod mho;
 pub mod parse;
+pub mod reconcile;
 pub mod seed;
 
 pub use engine::{AttackMode, EstimConf, HiddenTarget};
