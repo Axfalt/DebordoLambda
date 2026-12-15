@@ -19,7 +19,9 @@ use std::time::{Duration, Instant};
 const USAGE: &str = concat!(
     "Usage : estimation25 [--api [--userkey CLÉ]] [--town_id ID] [--jour N] [--demain] ",
     "[--seeds A-B] [--ames N] [--ames-veille N] [--penalite 0.04] [--penalite-veille 0.04] ",
-    "[--ames-max 1.2] [RELEVÉS]\n",
+    "[--ames-max 1.2] [--fda] [RELEVÉS]\n",
+    "  --fda                  le feu d'artifice a explosé la nuit dernière ",
+    "(baisse l'estimation du jour)\n",
     "Source des relevés :\n",
     "  --town_id ID --jour N  MyHordes Optimizer, sans clé MyHordes ",
     "(Pandémonium : ajoutez --ames-max 666)\n",
@@ -83,6 +85,7 @@ fn parse_args() -> Result<Args, String> {
                 o.day = Some(parse_value("--jour", v.trim_start_matches(['J', 'j']))?);
             }
             "--demain" | "--j1" => o.future = Some(true),
+            "--fda" => o.fireworks = Some(true),
             "--ames" => o.red_souls = Some(parse_value("--ames", &value("--ames")?)?),
             "--ames-veille" => {
                 o.planner_red_souls = Some(parse_value("--ames-veille", &value("--ames-veille")?)?);
@@ -105,6 +108,10 @@ fn parse_args() -> Result<Args, String> {
             s if s.starts_with("--demain=") => {
                 let v = &s["--demain=".len()..];
                 o.future = Some(parse_bool(v).ok_or_else(|| format!("valeur invalide : {s}"))?);
+            }
+            s if s.starts_with("--fda=") => {
+                let v = &s["--fda=".len()..];
+                o.fireworks = Some(parse_bool(v).ok_or_else(|| format!("valeur invalide : {s}"))?);
             }
             s if s.starts_with('-') => return Err(format!("option inconnue : {s}\n{USAGE}")),
             s => args.file = Some(s.to_string()),
@@ -314,6 +321,8 @@ fn run() -> Result<(), String> {
     };
     if input.future && !input.planner.is_empty() {
         eprintln!("relevés du planificateur ignorés : ils ne s'ajoutent qu'aux relevés du jour");
+    } else if input.fireworks && !input.planner.is_empty() {
+        eprintln!("relevés du planificateur ignorés : pris avant l'explosion du feu d'artifice");
     }
 
     let start = Instant::now();

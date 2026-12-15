@@ -20,6 +20,9 @@ pub struct InputOverrides {
     /// Penalty per red soul when the planner (J+1) readings were taken, if it differs from today's.
     pub planner_soul_penalty: Option<f64>,
     pub soul_max: Option<f64>,
+    /// The fireworks exploded last night (`fda`).
+    #[serde(default)]
+    pub fireworks: Option<bool>,
 }
 
 impl InputOverrides {
@@ -65,6 +68,8 @@ pub struct ParsedText {
     pub soul_penalty: Option<f64>,
     pub planner_soul_penalty: Option<f64>,
     pub soul_max: Option<f64>,
+    /// `fda: oui`: the fireworks exploded last night.
+    pub fireworks: Option<bool>,
     /// Non-empty lines that were neither a reading nor a known key.
     pub ignored: Vec<String>,
     /// Ignored `key: value` lines: most likely a typo that would silently change the search.
@@ -72,7 +77,7 @@ pub struct ParsedText {
 }
 
 impl ParsedText {
-    /// The text's red-soul settings, overridden by `o` (day and J+1 flag excluded).
+    /// The text's red-soul and fireworks settings, overridden by `o` (day and J+1 flag excluded).
     #[must_use]
     pub fn settings(&self, o: &InputOverrides) -> InputOverrides {
         InputOverrides {
@@ -83,6 +88,7 @@ impl ParsedText {
             soul_penalty: o.soul_penalty.or(self.soul_penalty),
             planner_soul_penalty: o.planner_soul_penalty.or(self.planner_soul_penalty),
             soul_max: o.soul_max.or(self.soul_max),
+            fireworks: o.fireworks.or(self.fireworks),
         }
     }
 
@@ -108,7 +114,9 @@ impl ParsedText {
         let planner_factor = |souls: u32| soul_factor(souls, planner_penalty, max);
         let souls = o.red_souls.or(self.red_souls);
         let planner_souls = o.planner_red_souls.or(self.planner_red_souls).or(souls);
+        let fireworks = o.fireworks.or(self.fireworks).unwrap_or(false);
 
+        // Yesterday's J+1 readings estimate today's attack, which last night's fireworks lowered.
         if self.readings.is_empty() && !self.planner.is_empty() {
             // Displayed with the planner day's factor; tonight's attack uses today's.
             let readings_factor = planner_factor(planner_souls.unwrap_or(0));
@@ -127,7 +135,12 @@ impl ParsedText {
                 planner_soul_factor: None,
                 attack_soul_factor: Some(night_factor)
                     .filter(|&f| factors_differ(f, readings_factor)),
+                fireworks,
             });
+        }
+        let future = o.future.or(self.future).unwrap_or(false);
+        if future && fireworks {
+            return Err(EstimationError::FireworksFuture);
         }
         let today_factor = factor(souls.unwrap_or(0));
         Ok(EstimationInput {
@@ -136,7 +149,7 @@ impl ParsedText {
                 .or(self.day)
                 .or(self.planner_day.map(|d| d + 1))
                 .ok_or(EstimationError::MissingDay)?,
-            future: o.future.or(self.future).unwrap_or(false),
+            future,
             mode,
             readings: self.readings,
             planner: self.planner,
@@ -146,6 +159,7 @@ impl ParsedText {
                 .map(planner_factor)
                 .filter(|&f| factors_differ(f, today_factor)),
             attack_soul_factor: None,
+            fireworks,
         })
     }
 }
@@ -214,6 +228,9 @@ pub fn format_overrides(overrides: &InputOverrides) -> String {
     if let Some(m) = overrides.soul_max {
         let _ = writeln!(out, "âmes max: {m}");
     }
+    if overrides.fireworks == Some(true) {
+        out.push_str("fda: oui\n");
+    }
     out
 }
 
@@ -240,7 +257,10 @@ pub fn format_input_text(
         let _ = writeln!(out, "town_id: {town_id}");
     }
     let _ = writeln!(out, "jour: {}", input.estimated_day());
-    out.push_str(&format_overrides(&settings.resolved()));
+    out.push_str(&format_overrides(&InputOverrides {
+        fireworks: Some(input.fireworks),
+        ..settings.resolved()
+    }));
     if input.future {
         section(&mut out, "Planificateur", input.day, &input.readings);
     } else {
@@ -294,7 +314,7 @@ pub fn parse_text(text: &str) -> ParsedText {
                 .map(|c| match c {
                     'â' => 'a',
                     'é' => 'e',
-                    '_' | '-' => ' ',
+                    '_' | '-' | '\'' | '’' => ' ',
                     c => c,
                 })
                 .collect();
@@ -335,6 +355,9 @@ pub fn parse_text(text: &str) -> ParsedText {
                     .is_some(),
                 "demain" | "j+1" | "futur" | "future" => {
                     parse_bool(value).map(|b| parsed.future = Some(b)).is_some()
+                }
+                "fda" | "feu d artifice" | "feux d artifice" | "fireworks" => {
+                    parse_bool(value).map(|b| parsed.fireworks = Some(b)).is_some()
                 }
                 _ => false,
             }
@@ -561,5 +584,57 @@ mod tests {
     #[test]
     fn test_day_accepts_j_prefix() {
         assert_eq!(parse_text("jour: J14").day, Some(14));
+    }
+
+    #[test]
+    fn test_fireworks_keys() {
+        for line in ["fda: oui", "Feu d'artifice: oui", "feux_d_artifice = true"] {
+            let parsed = parse_text(&format!("{line}\n{TWO_SECTIONS}"));
+            assert_eq!(parsed.fireworks, Some(true), "{line}");
+            assert!(!parsed.unknown_settings.contains(&line.to_string()), "{line}");
+            let input = parsed.into_input(&InputOverrides::default()).unwrap();
+            assert!(input.fireworks);
+            // Yesterday's J+1 readings were taken before the explosion.
+            assert_eq!(input.planner.len(), 2);
+            assert!(input.planner_readings().is_empty());
+        }
+        let input = parse_text(TWO_SECTIONS)
+            .into_input(&InputOverrides::default())
+            .unwrap();
+        assert!(!input.fireworks);
+        assert_eq!(input.planner_readings().len(), 2);
+    }
+
+    #[test]
+    fn test_fireworks_are_refused_for_tomorrow() {
+        let text = "jour: 17\ndemain: oui\nfda: oui\n33% : 3666 - 4555\n";
+        assert_eq!(
+            parse_text(text).into_input(&InputOverrides::default()),
+            Err(EstimationError::FireworksFuture)
+        );
+
+        // Yesterday's J+1 readings alone estimate today's attack, which the fireworks lowered.
+        let text = "fda: oui\nPlanificateur J17\n0% : 4060 - 5340\n";
+        let input = parse_text(text)
+            .into_input(&InputOverrides::default())
+            .unwrap();
+        assert!(input.future && input.fireworks);
+    }
+
+    #[test]
+    fn test_fireworks_roundtrip_through_input_text() {
+        let overrides = InputOverrides {
+            fireworks: Some(true),
+            ..InputOverrides::default()
+        };
+        let today = parse_text(TWO_SECTIONS).into_input(&overrides).unwrap();
+        let text = format_input_text(&today, &InputOverrides::default(), None);
+        assert!(text.contains("\nfda: oui\n"));
+        let back = parse_text(&text)
+            .into_input(&InputOverrides::default())
+            .unwrap();
+        assert_eq!(back, today);
+
+        assert_eq!(format_overrides(&overrides), "fda: oui\n");
     }
 }

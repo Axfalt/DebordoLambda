@@ -268,6 +268,12 @@ commands = [
                 "required": False
             },
             {
+                "name": "fda",
+                "description": "Le feu d'artifice a explosé la nuit dernière (défaut: false)",
+                "type": 5,  # BOOLEAN
+                "required": False
+            },
+            {
                 "name": "no_api",
                 "description": "Ignorer la clé API enregistrée (défaut: false)",
                 "type": 5,  # BOOLEAN

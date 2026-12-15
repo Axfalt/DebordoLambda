@@ -3,8 +3,8 @@
 //! range of the hidden targets they allow.
 
 use crate::engine::{
-    AttackMode, DayModel, EstimConf, HiddenTarget, MAX_ROUNDS, factors_differ, future_blocks,
-    rounds_for_percent,
+    AttackMode, DayModel, EstimConf, FIREWORKS_CUT, HiddenTarget, MAX_ROUNDS, factors_differ,
+    fireworks_lowered, future_blocks, rounds_for_percent,
 };
 use crate::seed::{Window, WindowMatch};
 use serde::{Deserialize, Serialize};
@@ -42,6 +42,11 @@ pub struct EstimationInput {
     /// displayed with yesterday's penalty, tonight's attack using today's).
     #[serde(default)]
     pub attack_soul_factor: Option<f64>,
+    /// The fireworks exploded the night before the estimated day, lowering its estimation
+    /// ([`crate::engine::fireworks_lowered`]): today's readings show the lowered targets, while
+    /// J+1 readings, taken the day before, show the original ones.
+    #[serde(default)]
+    pub fireworks: bool,
 }
 
 fn unit_factor() -> f64 {
@@ -59,6 +64,7 @@ impl Default for EstimationInput {
             soul_factor: 1.0,
             planner_soul_factor: None,
             attack_soul_factor: None,
+            fireworks: false,
         }
     }
 }
@@ -88,6 +94,17 @@ impl EstimationInput {
     pub fn night_soul_factor(&self) -> f64 {
         self.attack_soul_factor.unwrap_or(self.soul_factor)
     }
+
+    /// Yesterday's J+1 readings, unless the fireworks lowered the targets after they were taken:
+    /// they can no longer share a search with today's readings.
+    #[must_use]
+    pub fn planner_readings(&self) -> &[Reading] {
+        if self.future || self.fireworks {
+            &[]
+        } else {
+            &self.planner
+        }
+    }
 }
 
 /// A validated reading, keyed by the number of offset rounds it reveals.
@@ -109,6 +126,8 @@ pub enum EstimationError {
     ConflictingReadings(Reading, Reading),
     /// Today's reading and yesterday's J+1 reading at this percentage cannot share one path.
     PlannerMismatch(u32),
+    /// The fireworks of last night do not change tomorrow's estimation.
+    FireworksFuture,
     Inconsistent,
     Cancelled,
 }
@@ -142,10 +161,15 @@ impl fmt::Display for EstimationError {
                 f,
                 "le relevé du jour et le relevé J+1 de la veille à {pct}% sont incompatibles."
             ),
+            EstimationError::FireworksFuture => write!(
+                f,
+                "`fda` (feu d'artifice explosé la nuit dernière) ne change que l'attaque du jour, \
+                 pas l'estimation J+1 de demain."
+            ),
             EstimationError::Inconsistent => write!(
                 f,
-                "aucune seed ne reproduit ces relevés. Vérifiez le jour, le mode, l'option J+1 \
-                 et les âmes rouges (les événements ne sont pas modélisés)."
+                "aucune seed ne reproduit ces relevés. Vérifiez le jour, le mode, l'option J+1, \
+                 les âmes rouges et le feu d'artifice (`fda`) (les événements ne sont pas modélisés)."
             ),
             EstimationError::Cancelled => write!(f, "recherche annulée."),
         }
@@ -235,13 +259,14 @@ fn raw_observations(
         .iter()
         .map(|o| RawObservation::new(o, input.blocks(), input.soul_factor))
         .collect();
-    if input.future {
+    let planner = input.planner_readings();
+    if planner.is_empty() {
         return Ok(raw);
     }
 
     let planner_blocks = future_blocks(input.day);
     let planner_soul = input.planner_soul_factor.unwrap_or(input.soul_factor);
-    for p in validate(&input.planner)? {
+    for p in validate(planner)? {
         let extra = RawObservation::new(&p, planner_blocks, planner_soul);
         match raw.iter_mut().find(|r| r.rounds == p.rounds) {
             Some(r) => {
@@ -258,26 +283,76 @@ fn raw_observations(
     Ok(raw)
 }
 
-/// Calls `f(value, target)` for every generator draw whose targets lie in `[t_lo, t_hi]`, once
-/// per run of consecutive shifts giving the same targets.
+/// Lowest fireworks ratio (`1 - 16 / 100`), bounding how far they can lower a target.
+const FIREWORKS_MIN_RATIO: f64 = 0.84;
+
+/// Calls `f(attack, target)` for every generator draw whose readable targets lie in
+/// `[t_lo, t_hi]`, once per run of consecutive shifts giving the same targets. `attack` is the
+/// range of the night attack this draw allows (before the red-soul factor); `target` is what
+/// the readings show, so the targets lowered by the fireworks when today's readings follow
+/// them.
 fn for_each_draw(
     input: &EstimationInput,
     conf: &EstimConf,
     (t_lo, t_hi): (i64, i64),
-    mut f: impl FnMut(i64, HiddenTarget),
+    mut f: impl FnMut((i64, i64), HiddenTarget),
 ) {
     let model = DayModel::new(input.estimated_day(), input.mode, conf);
     let (value_lo, value_hi) = model.range;
+    let hard = input.mode == AttackMode::Hard;
+    let lowered_readings = input.fireworks && !input.future;
 
-    // tmin <= value <= tmax.
-    for value in t_lo.max(value_lo)..=t_hi.min(value_hi) {
+    // tmin <= value <= tmax. The fireworks lower the readable targets below `value * 0.84`.
+    let value_max = if lowered_readings {
+        ((t_hi + 1) as f64 / FIREWORKS_MIN_RATIO).ceil() as i64
+    } else {
+        t_hi
+    };
+    for value in t_lo.max(value_lo)..=value_max.min(value_hi) {
         let mut emit = |(tmin, tmax): (i64, i64)| {
+            // Hard mode redraws the attack anywhere in [tmin, tmax].
+            let zombies = if hard { (tmin, tmax) } else { (value, value) };
+            if lowered_readings {
+                // The offsets come from the original targets, before the explosion.
+                let mut pairs: Option<Vec<(i64, i64)>> = None;
+                for k in FIREWORKS_CUT {
+                    for z in zombies.0..=zombies.1 {
+                        let (attack, lo, hi) = fireworks_lowered(z, tmin, tmax, k);
+                        if lo < t_lo || hi > t_hi {
+                            continue;
+                        }
+                        let pairs = pairs
+                            .get_or_insert_with(|| model.offset_pairs(tmin, tmax).collect());
+                        for &(om0, ox0) in pairs.iter() {
+                            let target = HiddenTarget {
+                                tmin: lo,
+                                tmax: hi,
+                                om0,
+                                ox0,
+                            };
+                            f((attack, attack), target);
+                        }
+                    }
+                }
+                return;
+            }
+
             if tmin < t_lo || tmax > t_hi {
                 return;
             }
+            let attack = if input.fireworks {
+                // J+1 readings taken before the explosion: only the attack is lowered.
+                let cut = |z, k| fireworks_lowered(z, z, z, k).0;
+                (
+                    cut(zombies.0, *FIREWORKS_CUT.end()),
+                    cut(zombies.1, *FIREWORKS_CUT.start()),
+                )
+            } else {
+                zombies
+            };
             for (om0, ox0) in model.offset_pairs(tmin, tmax) {
                 f(
-                    value,
+                    attack,
                     HiddenTarget {
                         tmin,
                         tmax,
@@ -339,13 +414,7 @@ type DrawTable = HashMap<(i64, i64), Vec<(i64, i64, i64, i64)>>;
 /// Enumerates the generator once for all windows.
 fn draw_table(input: &EstimationInput, conf: &EstimConf, bounds: (i64, i64)) -> DrawTable {
     let mut attacks: HashMap<HiddenTarget, (i64, i64)> = HashMap::new();
-    for_each_draw(input, conf, bounds, |value, t| {
-        // Hard mode redraws the attack anywhere in [tmin, tmax].
-        let (lo, hi) = if input.mode == AttackMode::Hard {
-            (t.tmin, t.tmax)
-        } else {
-            (value, value)
-        };
+    for_each_draw(input, conf, bounds, |(lo, hi), t| {
         attacks
             .entry(t)
             .and_modify(|(a, b)| (*a, *b) = ((*a).min(lo), (*b).max(hi)))
@@ -877,5 +946,57 @@ mod tests {
             ..EstimationInput::default()
         };
         assert_recovered(&input, seed, value);
+    }
+
+    /// `target` as the fireworks leave it: lowered targets, same offsets.
+    fn after_fireworks(value: i64, target: &HiddenTarget, k: i64) -> (i64, HiddenTarget) {
+        let (zombies, tmin, tmax) = fireworks_lowered(value, target.tmin, target.tmax, k);
+        (
+            zombies,
+            HiddenTarget {
+                tmin,
+                tmax,
+                ..*target
+            },
+        )
+    }
+
+    #[test]
+    fn test_synthetic_day_after_fireworks_is_recovered() {
+        let mut rng = Mt64::new(16);
+        let seed = 0x0f1e_2d3c;
+        let (value, target) = random_draw(16, &mut rng);
+        let (zombies, lowered) = after_fireworks(value, &target, 14);
+        let input = EstimationInput {
+            day: 16,
+            readings: php_readings(&lowered, seed, 8..=MAX_ROUNDS, 1, 1.0),
+            // Taken the day before, on the original targets: ignored.
+            planner: php_readings(&target, seed, 0..=MAX_ROUNDS, future_blocks(16), 1.0),
+            fireworks: true,
+            ..EstimationInput::default()
+        };
+        assert!(input.planner_readings().is_empty());
+        assert_recovered(&input, seed, zombies);
+        let (_, hi) = search(&input, seed..=seed).unwrap().attack();
+        assert!(hi < value, "attack {hi} not lowered below {value}");
+    }
+
+    #[test]
+    fn test_synthetic_planner_only_after_fireworks_lowers_the_attack() {
+        let mut rng = Mt64::new(19);
+        let seed = 0x5eed_f1a5;
+        let (value, target) = random_draw(18, &mut rng);
+        let input = EstimationInput {
+            day: 17,
+            future: true,
+            readings: php_readings(&target, seed, 0..=12, future_blocks(18), 1.0),
+            fireworks: true,
+            ..EstimationInput::default()
+        };
+        for k in FIREWORKS_CUT {
+            assert_recovered(&input, seed, fireworks_lowered(value, value, value, k).0);
+        }
+        let (_, hi) = search(&input, seed..=seed).unwrap().attack();
+        assert!(hi < value, "attack {hi} not lowered below {value}");
     }
 }
