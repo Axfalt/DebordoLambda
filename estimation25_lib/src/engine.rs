@@ -108,6 +108,24 @@ pub fn shift_raw_max(day: i64, conf: &EstimConf) -> i64 {
     (conf.shift as f64 * day_factor(day) * 100.0) as i64
 }
 
+/// `mt_rand(13, 16)`: percent of the zombies the fireworks remove from the estimation.
+pub const FIREWORKS_CUT: std::ops::RangeInclusive<i64> = 13..=16;
+
+/// Estimation lowered by the fireworks exploding (`BuildingDestructionListener`,
+/// `small_fireworks_#00`), with a cut of `k` percent: `(zombies, target_min, target_max)`.
+/// The offsets and the seed are kept.
+#[must_use]
+pub fn fireworks_lowered(zombies: i64, tmin: i64, tmax: i64, k: i64) -> (i64, i64, i64) {
+    let ratio = 1.0 - k as f64 / 100.0;
+    let z = zombies as f64;
+    let diff = z - z * ratio;
+    (
+        (z * ratio).floor() as i64,
+        (tmin as f64 - diff).floor() as i64,
+        (tmax as f64 - diff).floor() as i64,
+    )
+}
+
 /// Hidden state of a day's estimation, as stored in `ZombieEstimation`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct HiddenTarget {
@@ -407,6 +425,14 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn test_fireworks_lowered() {
+        // ratio 0.87: 2000 * 0.87 = 1740, diff = 260.
+        assert_eq!(fireworks_lowered(2000, 1900, 2200, 13), (1740, 1640, 1940));
+        // ratio 0.84: 2001 * 0.84 = 1680.84, diff = 320.16.
+        assert_eq!(fireworks_lowered(2001, 1900, 2200, 16), (1680, 1579, 1879));
     }
 
     #[test]

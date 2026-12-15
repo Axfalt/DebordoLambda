@@ -54,14 +54,22 @@ fn write_parameters(out: &mut String, input: &EstimationInput, obs: &[Observatio
             first.pct,
             last.pct
         )?;
-        if !input.future && !input.planner.is_empty() {
+        let planner = input.planner_readings();
+        if !planner.is_empty() {
             write!(
                 out,
                 " + {} J+1 du J{} (blocs de {})",
-                input.planner.len(),
+                planner.len(),
                 input.day - 1,
                 future_blocks(input.day)
             )?;
+        }
+        out.push('\n');
+    }
+    if input.fireworks {
+        out.push_str("• **🎆 Feu d'artifice**: explosé la nuit dernière (attaque ×0.84–0.87)");
+        if !input.future && !input.planner.is_empty() {
+            out.push_str(" — relevés J+1 de la veille ignorés");
         }
         out.push('\n');
     }
@@ -69,7 +77,7 @@ fn write_parameters(out: &mut String, input: &EstimationInput, obs: &[Observatio
         writeln!(out, "• **⚔️ Mode**: {}", input.mode.label())?;
     }
     let eve = input.planner_soul_factor.filter(|&f| {
-        !input.future && !input.planner.is_empty() && factors_differ(f, input.soul_factor)
+        !input.planner_readings().is_empty() && factors_differ(f, input.soul_factor)
     });
     let night = Some(input.night_soul_factor()).filter(|&f| factors_differ(f, input.soul_factor));
     if input.has_red_souls() || eve.is_some() {

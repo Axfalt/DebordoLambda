@@ -1208,7 +1208,7 @@ fn unknown_settings_message(lines: &[String]) -> String {
     let listed: Vec<String> = lines.iter().map(|l| format!("`{l}`")).collect();
     format!(
         "Erreur : réglage non compris : {}.\nRéglages acceptés : `town_id`, `jour`, `âmes`, \
-         `âmes veille`, `pénalité`, `pénalité veille`, `âmes max`, `demain` \
+         `âmes veille`, `pénalité`, `pénalité veille`, `âmes max`, `demain`, `fda` \
          (ex. `pénalité veille: 0.04`).",
         listed.join(", ")
     )

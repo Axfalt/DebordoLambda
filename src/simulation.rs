@@ -7,7 +7,7 @@ use std::cmp;
 use std::cmp::max;
 use std::collections::HashMap;
 
-const FLAG_REDUCTION_RATE: f64 = 0.025;
+const FLAG_ATTRACTION_RATE: f64 = 0.025;
 const BASE_LEVEL_MIN: u32 = 45;
 const BASE_LEVEL_MAX: u32 = 55;
 const UNLUCKY_BOOST: f64 = 0.3;
@@ -24,6 +24,8 @@ pub struct AttackSimulator {
 
 struct ActiveRoll {
     targets: usize,
+    citizens: usize,
+    flag_holders: usize,
     max_active: i32,
     active_factor: f64,
     leftover: i32,
@@ -67,12 +69,22 @@ fn active_roll(
     let active_factor = (level / 100.0).clamp(0.0, 1.0);
     let max_active = (total_attack as f64 * active_factor).round() as i32;
 
-    let flag_step = (total_attack as f64 * FLAG_REDUCTION_RATE).round() as i32;
-    let leftover = max_active.min(overflow) - drapo.max(0) * flag_step;
-    let flag_bonus = if drapo > 0 { flag_step } else { 0 };
+    // Flags (NightlyHandler, attraction before S19): each flag holder pulls
+    // round(2.5 % of the attacking zombies) onto themself, on top of their
+    // share if they are a target; the rest is spread over the targets.
+    let attacking = max_active.min(overflow);
+    let flag_holders = drapo.clamp(0, nb_hab);
+    let flag_bonus = if flag_holders > 0 {
+        (attacking as f64 * FLAG_ATTRACTION_RATE).round() as i32
+    } else {
+        0
+    };
+    let leftover = attacking - flag_holders * flag_bonus;
 
     Some(ActiveRoll {
         targets: targets as usize,
+        citizens: nb_hab as usize,
+        flag_holders: flag_holders as usize,
         max_active,
         active_factor,
         leftover,
@@ -100,13 +112,32 @@ impl AttackSimulator {
         active_roll(config, total_attack, overflow, b_level_override, base_level)
     }
 
+    /// Fills `allocated_buf` with the zombies each attacked citizen receives,
+    /// in random order. Without flags it holds one entry per target; with
+    /// flags it holds one per citizen (0 for those left alone), since a flag
+    /// holder is attacked by its flag even when it is not a target.
     fn distribute(&mut self, roll: &ActiveRoll) {
-        let targets = roll.targets;
-        let leftover = roll.leftover;
+        self.distribute_targets(roll.targets, roll.leftover);
+        if roll.flag_holders == 0 {
+            return;
+        }
 
+        // The game pairs the shuffled targets with the shares at random, so
+        // any citizen is a target with the same chance; the flag holders are
+        // then distinct random citizens.
+        self.allocated_buf.resize(roll.citizens.max(roll.targets), 0);
+        let len = self.allocated_buf.len();
+        for i in 0..roll.flag_holders.min(len) {
+            let j = self.rng.random_range(i..len);
+            self.allocated_buf.swap(i, j);
+            self.allocated_buf[i] += roll.flag_bonus;
+        }
+    }
+
+    fn distribute_targets(&mut self, targets: usize, leftover: i32) {
         if leftover <= 0 {
             self.allocated_buf.clear();
-            self.allocated_buf.resize(targets, roll.flag_bonus);
+            self.allocated_buf.resize(targets, 0);
             return;
         }
 
@@ -141,9 +172,6 @@ impl AttackSimulator {
             self.allocated_buf[idx] += 1;
             attacking_cache -= 1;
         }
-
-        let flag_bonus = roll.flag_bonus;
-        self.allocated_buf.iter_mut().for_each(|x| *x += flag_bonus);
     }
 
     pub fn simulate_attack_with_max_active(
@@ -321,23 +349,19 @@ fn plan_attack_points(config: &SimConfig, b_level: i32, threshold: i32) -> Attac
             continue;
         }
 
+        // Flags take round(2.5 %) of the attacking zombies each, so the
+        // biggest single hit does not always grow with the base level.
+        let mut can_kill = false;
         for base_level in BASE_LEVEL_MIN..=BASE_LEVEL_MAX {
-            let max_active = active_roll(config, total_attack, overflow, Some(b_level), base_level)
-                .map_or(0, |roll| roll.max_active);
+            let roll = active_roll(config, total_attack, overflow, Some(b_level), base_level);
+            let max_active = roll.as_ref().map_or(0, |roll| roll.max_active);
             if max_active < overflow {
                 capped_max_active += weight * max_active.max(0) as f64;
                 capped_weight += weight;
             }
+            can_kill |= roll.is_some_and(|roll| roll.leftover.max(0) + roll.flag_bonus > threshold);
         }
 
-        let can_kill = active_roll(
-            config,
-            total_attack,
-            overflow,
-            Some(b_level),
-            BASE_LEVEL_MAX,
-        )
-        .is_some_and(|roll| roll.leftover.max(0) + roll.flag_bonus > threshold);
         if can_kill {
             plan.points.push(AttackPoint {
                 total_attack,
@@ -1693,14 +1717,60 @@ mod tests {
             b_level: Some(10),
             ..Default::default()
         };
-        // Flags remove 25 from the overflow but add 25 to every target:
-        // leftover = 0, so each target gets exactly the 25 flag bonus.
+        // 25 zombies attack (max_active is far above the overflow): the flag
+        // takes round(25 * 2.5 %) = 1 of them, not 2.5 % of the 1000 total,
+        // so a citizen never receives more than 24 + 1.
         let (death_possible, _) = sim.roll_attack_above(&config, 1000, 25, None, 24);
         assert!(death_possible);
-        assert!(sim.allocated_buf.iter().all(|&x| x == 25));
+        assert_eq!(sim.allocated_buf.len(), 40, "a flag makes every citizen a possible target");
+        assert_eq!(sim.allocated_buf.iter().sum::<i32>(), 25);
 
         let (death_possible, _) = sim.roll_attack_above(&config, 1000, 25, None, 25);
         assert!(!death_possible);
+    }
+
+    #[test]
+    fn test_flag_bonus_goes_to_flag_holders_only() {
+        let mut sim = AttackSimulator::new();
+        let config = SimConfig {
+            day: 10,
+            nb_hab: 40,
+            nb_drapo: 34,
+            b_level: Some(10),
+            ..Default::default()
+        };
+        // 100 zombies attack; each of the 34 flags pulls round(2.5) = 3, which
+        // leaves nothing for the targets (as in the game, the flags may pull
+        // more than attack): exactly the 34 flag holders get 3 zombies.
+        let allocated = sim.simulate_attack(&config, 1000, 100, None);
+        assert_eq!(allocated.len(), 40);
+        assert_eq!(allocated.iter().filter(|&&x| x == 3).count(), 34);
+        assert_eq!(allocated.iter().filter(|&&x| x == 0).count(), 6);
+    }
+
+    #[test]
+    fn test_flag_holder_outside_targets_is_still_attacked() {
+        let mut sim = AttackSimulator::new();
+        let config = SimConfig {
+            day: 1,
+            nb_hab: 40,
+            nb_drapo: 1,
+            b_level: Some(10),
+            ..Default::default()
+        };
+        // 10 targets out of 40 citizens: over many nights the flag holder is
+        // regularly not a target, and then gets only its flag's zombies.
+        let mut alone = 0;
+        for _ in 0..200 {
+            let allocated = sim.simulate_attack(&config, 1000, 200, None);
+            assert_eq!(allocated.len(), 40);
+            assert_eq!(allocated.iter().sum::<i32>(), 200);
+            // 10 targets plus a flag holder that is not one of them.
+            if allocated.iter().filter(|&&x| x > 0).count() == 11 {
+                alone += 1;
+            }
+        }
+        assert!(alone > 0, "the flag holder should sometimes be attacked alone");
     }
 
     // =========================================================================
